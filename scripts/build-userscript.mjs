@@ -42,7 +42,7 @@ const viewerCode = fs.readFileSync(viewerPath, "utf8");
 const userscript = `// ==UserScript==
 // @name         ScrollFp Mobile Feed Viewer
 // @namespace    https://scrollfp.local/
-// @version      2.0${updateHeaderLines}
+// @version      3.0${updateHeaderLines}
 // @description  Vertical infinite-scroll feed viewer + auto-like + Telegram sync untuk browser HP (Tampermonkey / Violentmonkey / Userscripts iOS).
 // @match        *://*/*
 // @run-at       document-idle
@@ -428,6 +428,88 @@ const userscript = `// ==UserScript==
     if (msg.type === "send_telegram") {
       return sendTelegramItem(msg.item || {}, msg.reason || "save");
     }
+    if (msg.type === "tg_sync_get") {
+      const cfg = getJson(TG_KEY, { token: "", chatId: "", autoOnLike: false });
+      const cleanToken = cleanTelegramToken(cfg.token);
+      const cleanChat = String(cfg.chatId || "").trim().replace(/\\s+/g, "");
+      if (!cleanToken || !cleanChat) return { ok: false, error: "not_configured" };
+      const r = await gmPostJson("https://api.telegram.org/bot" + cleanToken + "/getChat", { chat_id: cleanChat });
+      if (!r.ok || !r.data || !r.data.result) {
+        return { ok: false, error: humanizeTelegramError(r.status, r.data && r.data.description) };
+      }
+      const pinned = r.data.result.pinned_message;
+      const text = String((pinned && (pinned.text || pinned.caption)) || "");
+      const m = text.match(/\\[sfp:(\\{[^\\]]+\\})\\]/);
+      if (!m) return { ok: true, state: null, messageId: pinned ? pinned.message_id : null };
+      try {
+        const parsed = JSON.parse(m[1]);
+        return {
+          ok: true,
+          messageId: pinned.message_id,
+          state: {
+            host: String(parsed.h || ""),
+            id: String(parsed.id || ""),
+            title: String(parsed.title || parsed.id || ""),
+            savedAt: Number(parsed.t || 0),
+          },
+        };
+      } catch {
+        return { ok: true, state: null, messageId: pinned.message_id };
+      }
+    }
+    if (msg.type === "tg_sync_set") {
+      const cfg = getJson(TG_KEY, { token: "", chatId: "", autoOnLike: false });
+      const cleanToken = cleanTelegramToken(cfg.token);
+      const cleanChat = String(cfg.chatId || "").trim().replace(/\\s+/g, "");
+      if (!cleanToken || !cleanChat) return { ok: false, error: "not_configured" };
+      const host = String(msg.host || "").replace(/^www\\./i, "");
+      const id = String(msg.id || "");
+      const title = String(msg.title || id).slice(0, 60);
+      const savedAt = Number(msg.savedAt || Date.now());
+      if (!id) return { ok: false, error: "empty_id" };
+      const baseApi = "https://api.telegram.org/bot" + cleanToken;
+      const marker = "[sfp:" + JSON.stringify({ h: host, id, title, t: savedAt }) + "]";
+      const syncText =
+        "📌 <b>Terakhir Dilihat</b> · <code>" + escapeTgHtml(host) + "</code>\\n" +
+        "<b>" + escapeTgHtml(title) + "</b> (ID: <code>" + escapeTgHtml(id) + "</code>)\\n" +
+        "<code>" + escapeTgHtml(marker) + "</code>";
+      let pinMsgId = msg.messageId || null;
+      if (!pinMsgId) {
+        const chatRes = await gmPostJson(baseApi + "/getChat", { chat_id: cleanChat });
+        const pinned = chatRes.ok && chatRes.data && chatRes.data.result ? chatRes.data.result.pinned_message : null;
+        const pinnedText = String((pinned && (pinned.text || pinned.caption)) || "");
+        if (pinned && pinnedText.includes("[sfp:")) pinMsgId = pinned.message_id;
+      }
+      if (pinMsgId) {
+        const editRes = await gmPostJson(baseApi + "/editMessageText", {
+          chat_id: cleanChat,
+          message_id: pinMsgId,
+          text: syncText,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        });
+        if (editRes.ok || /message is not modified/i.test(String((editRes.data && editRes.data.description) || ""))) {
+          return { ok: true, messageId: pinMsgId, mode: "edited" };
+        }
+      }
+      const sent = await gmPostJson(baseApi + "/sendMessage", {
+        chat_id: cleanChat,
+        text: syncText,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+        disable_notification: true,
+      });
+      if (!sent.ok || !sent.data || !sent.data.result) {
+        return { ok: false, error: humanizeTelegramError(sent.status, sent.data && sent.data.description) };
+      }
+      const newMsgId = sent.data.result.message_id;
+      await gmPostJson(baseApi + "/pinChatMessage", {
+        chat_id: cleanChat,
+        message_id: newMsgId,
+        disable_notification: true,
+      });
+      return { ok: true, messageId: newMsgId, mode: "pinned" };
+    }
     if (msg.type === "test_telegram") {
       const cfg = getJson(TG_KEY, { token: "", chatId: "", autoOnLike: false });
       const cleanToken = cleanTelegramToken(msg.token !== undefined ? msg.token : cfg.token);
@@ -657,6 +739,26 @@ ${viewerCode}
   }
 
   ensureFab();
+
+  // Auto-reopen Mode Feed bila tab HP di-refresh oleh browser di background saat viewer masih terbuka.
+  try {
+    const domains = getJson(DOMAINS_KEY, []);
+    const enabled = Array.isArray(domains) && domains.includes(location.hostname);
+    if (enabled && sessionStorage.getItem("scrollfp:autoOpen:" + location.hostname) === "1") {
+      setTimeout(() => {
+        if (!document.getElementById("scrollfp-intab-root")) {
+          const extracted = typeof window.__scrollFpExtract === "function"
+            ? window.__scrollFpExtract({ mode: "auto", sniffedUrls: [] })
+            : null;
+          if (extracted && Array.isArray(extracted.items) && extracted.items.length > 0 && typeof window.__scrollFpOpenViewer === "function") {
+            window.__scrollFpOpenViewer(extracted);
+          }
+        }
+      }, 450);
+    }
+  } catch {
+    // ignore
+  }
 
   // Auto-learner pasif untuk HP (karena browser mobile userscript tidak punya chrome.webRequest).
   // Aktif hanya di domain yang sudah di-toggle agar tidak mengganggu situs lain.

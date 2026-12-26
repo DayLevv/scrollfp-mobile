@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const EXT_NAME = "ScrollFp Bridge";
-const EXT_VERSION = "2.0";
+const EXT_VERSION = "3.0";
 const MEDIA_URL_RE = /\.(?:m3u8|mp4|webm|m4v|mpd)(?:[?#]|$)/i;
 const IGNORE_SEG_RE = /\.(?:ts|m4s|vtt|srt|jpg|jpeg|png|webp|gif|svg|woff2?|css|js)(?:[?#]|$)/i;
 function replaceIdDeep(val, postId) {
@@ -1253,6 +1253,113 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           reason: msg.reason || "save",
         });
         sendResponse(res);
+        return;
+      }
+
+      if (msg.type === "tg_sync_get") {
+        const settings = await getSettings();
+        const token = cleanTelegramToken(settings.telegramToken);
+        const chatId = String(settings.telegramChatId || "").trim().replace(/\s+/g, "");
+        if (!token || !chatId) {
+          sendResponse({ ok: false, error: "not_configured" });
+          return;
+        }
+        const baseApi = `https://api.telegram.org/bot${token}`;
+        const r = await tgPostJson(baseApi, "getChat", { chat_id: chatId });
+        if (!r.ok || !r.data.result) {
+          sendResponse({ ok: false, error: humanizeTelegramError(r.status, r.data && r.data.description) });
+          return;
+        }
+        const pinned = r.data.result.pinned_message;
+        const text = String((pinned && (pinned.text || pinned.caption)) || "");
+        const m = text.match(/\[sfp:(\{[^\]]+\})\]/);
+        if (!m) {
+          sendResponse({ ok: true, state: null, messageId: pinned ? pinned.message_id : null });
+          return;
+        }
+        try {
+          const parsed = JSON.parse(m[1]);
+          sendResponse({
+            ok: true,
+            messageId: pinned.message_id,
+            state: {
+              host: String(parsed.h || ""),
+              id: String(parsed.id || ""),
+              title: String(parsed.title || parsed.id || ""),
+              savedAt: Number(parsed.t || 0),
+            },
+          });
+        } catch {
+          sendResponse({ ok: true, state: null, messageId: pinned.message_id });
+        }
+        return;
+      }
+
+      if (msg.type === "tg_sync_set") {
+        const settings = await getSettings();
+        const token = cleanTelegramToken(settings.telegramToken);
+        const chatId = String(settings.telegramChatId || "").trim().replace(/\s+/g, "");
+        if (!token || !chatId) {
+          sendResponse({ ok: false, error: "not_configured" });
+          return;
+        }
+        const host = String(msg.host || "").replace(/^www\./i, "");
+        const id = String(msg.id || "");
+        const title = String(msg.title || id).slice(0, 60);
+        const savedAt = Number(msg.savedAt || Date.now());
+        if (!id) {
+          sendResponse({ ok: false, error: "empty_id" });
+          return;
+        }
+        const baseApi = `https://api.telegram.org/bot${token}`;
+        const marker = `[sfp:${JSON.stringify({ h: host, id, title, t: savedAt })}]`;
+        const syncText =
+          `📌 <b>Terakhir Dilihat</b> · <code>${escapeTgHtml(host)}</code>\n` +
+          `<b>${escapeTgHtml(title)}</b> (ID: <code>${escapeTgHtml(id)}</code>)\n` +
+          `<code>${escapeTgHtml(marker)}</code>`;
+
+        let pinMsgId = msg.messageId || null;
+        if (!pinMsgId) {
+          const chatRes = await tgPostJson(baseApi, "getChat", { chat_id: chatId });
+          const pinned = chatRes.ok && chatRes.data.result ? chatRes.data.result.pinned_message : null;
+          const pinnedText = String((pinned && (pinned.text || pinned.caption)) || "");
+          if (pinned && pinnedText.includes("[sfp:")) {
+            pinMsgId = pinned.message_id;
+          }
+        }
+
+        if (pinMsgId) {
+          const editRes = await tgPostJson(baseApi, "editMessageText", {
+            chat_id: chatId,
+            message_id: pinMsgId,
+            text: syncText,
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+          });
+          if (editRes.ok || /message is not modified/i.test(String((editRes.data && editRes.data.description) || ""))) {
+            sendResponse({ ok: true, messageId: pinMsgId, mode: "edited" });
+            return;
+          }
+        }
+
+        const sent = await tgPostJson(baseApi, "sendMessage", {
+          chat_id: chatId,
+          text: syncText,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+          disable_notification: true,
+        });
+        if (!sent.ok || !sent.data.result) {
+          sendResponse({ ok: false, error: humanizeTelegramError(sent.status, sent.data && sent.data.description) });
+          return;
+        }
+        const newMsgId = sent.data.result.message_id;
+        await tgPostJson(baseApi, "pinChatMessage", {
+          chat_id: chatId,
+          message_id: newMsgId,
+          disable_notification: true,
+        }).catch(() => {});
+        sendResponse({ ok: true, messageId: newMsgId, mode: "pinned" });
         return;
       }
 

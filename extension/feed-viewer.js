@@ -323,6 +323,88 @@
       border: 1px solid rgba(56, 189, 248, 0.55);
       color: #bae6fd;
     }
+    .hud-btn-back {
+      border-color: rgba(56, 189, 248, 0.5);
+      background: rgba(14, 116, 144, 0.35);
+      color: #e0f2fe;
+    }
+    .overview-grid-overlay {
+      position: fixed;
+      inset: 0;
+      z-index: 65;
+      background: rgba(7, 9, 13, 0.94);
+      display: flex;
+      flex-direction: column;
+      padding: calc(12px + env(safe-area-inset-top, 0px)) 14px calc(16px + env(safe-area-inset-bottom, 0px));
+    }
+    .overview-grid-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding-bottom: 12px;
+      border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+      font-size: 14px;
+      font-weight: 700;
+      color: #f8fafc;
+    }
+    .overview-grid-body {
+      flex: 1;
+      overflow-y: auto;
+      padding-top: 12px;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+      gap: 8px;
+      align-content: start;
+    }
+    .ov-tile {
+      position: relative;
+      aspect-ratio: 3 / 4;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #0f172a;
+      border: 2px solid rgba(255, 255, 255, 0.1);
+      cursor: pointer;
+      padding: 0;
+    }
+    .ov-tile.is-active {
+      border-color: #38bdf8;
+      box-shadow: 0 0 14px rgba(56, 189, 248, 0.45);
+    }
+    .ov-tile img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+    .ov-tile-idx {
+      position: absolute;
+      left: 5px;
+      top: 5px;
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 5px;
+      border-radius: 5px;
+      background: rgba(0, 0, 0, 0.72);
+      color: #f8fafc;
+    }
+    .ov-tile-kind {
+      position: absolute;
+      right: 5px;
+      bottom: 5px;
+      font-size: 9px;
+      font-weight: 700;
+      padding: 2px 5px;
+      border-radius: 5px;
+      background: rgba(0, 0, 0, 0.72);
+      color: #bae6fd;
+    }
+    .ov-tile-kind.is-locked {
+      color: #cbd5e1;
+    }
+    .ov-tile-kind.is-gal {
+      color: #86efac;
+    }
     .infinite-sentinel {
       width: 100vw;
       min-height: 110px;
@@ -1785,6 +1867,14 @@
     const likeInFlight = new Set();
     const likeStorageKey = `scrollfp:liked:${location.hostname}`;
     const lastSeenStorageKey = `scrollfp:lastSeen:${location.hostname}`;
+    const autoOpenSessionKey = `scrollfp:autoOpen:${location.hostname}`;
+    const focusTagLabel = initialData.focusTagLabel || "";
+    const parentSnapshot = initialData.parentSnapshot || null;
+    try {
+      sessionStorage.setItem(autoOpenSessionKey, "1");
+    } catch {
+      // ignore
+    }
     // Simpan sangat ringan: hanya ID -> "r" (remote) | "l" (lokal), tanpa thumbnail/judul agar tidak berat.
     const loadLocalLikes = () => {
       try {
@@ -1833,9 +1923,11 @@
         // ignore
       }
     };
-    const previousLastSeen = loadLastSeen();
-    let allowTrackLastSeen = !previousLastSeen;
+    let previousLastSeen = loadLastSeen();
+    let allowTrackLastSeen = !previousLastSeen && !focusTagLabel;
     let isResumingLastSeen = false;
+    let tgSyncMsgId = null;
+    let tgSyncTimer = null;
     const loadedPageUrls = new Set([normalizePageUrl(initialData.source_url || location.href)]);
 
     let activeIndex = 0;
@@ -1867,24 +1959,39 @@
       close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
       refresh: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>',
       ext: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+      grid: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+      back: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>',
     };
 
     const hud = document.createElement("header");
     hud.className = "hud-top";
     hud.innerHTML = `
       <div class="hud-brand">
+        <button class="hud-btn hud-btn-back hud-btn-icon-only-mobile ${parentSnapshot ? "" : "hidden"}" data-role="back-feed" type="button" title="Kembali ke Feed Utama">${ICONS.back}<span class="hud-btn-label">Kembali</span></button>
         <span class="dot"></span>
         <span class="brand-title">ScrollFp</span>
         <span class="badge" data-role="badge"></span>
       </div>
       <div class="hud-actions">
         <button class="hud-btn hud-btn-retry hud-btn-icon-only-mobile hidden" data-role="retry-page" type="button" title="Muat ulang halaman berikutnya"></button>
+        <button class="hud-btn hud-btn-icon-only-mobile" data-role="grid-toggle" type="button" title="Overview Grid (G)">${ICONS.grid}</button>
         <button class="hud-btn hud-btn-icon-only-mobile" data-role="aspect" type="button" title="Ganti Fit / Fill (F)">${ICONS.fit}<span class="hud-btn-label js-aspect-txt">Fit</span></button>
         <button class="hud-btn hud-btn-icon-only-mobile" data-role="mute" type="button" title="Mute / Unmute (M)">${ICONS.volOn}<span class="hud-btn-label js-mute-txt">ON</span></button>
         <button class="hud-btn hud-btn-close" data-role="close" type="button" title="Tutup (Esc)">${ICONS.close}</button>
       </div>
     `;
     app.appendChild(hud);
+
+    const gridOverlay = document.createElement("div");
+    gridOverlay.className = "overview-grid-overlay hidden";
+    gridOverlay.innerHTML = `
+      <div class="overview-grid-head">
+        <span data-role="grid-title">Overview Feed</span>
+        <button class="hud-btn hud-btn-close" data-role="grid-close" type="button" title="Tutup Grid">${ICONS.close}</button>
+      </div>
+      <div class="overview-grid-body" data-role="grid-body"></div>
+    `;
+    app.appendChild(gridOverlay);
 
     const toastEl = document.createElement("div");
     toastEl.className = "toast";
@@ -1913,10 +2020,15 @@
     sentinel.className = "infinite-sentinel";
 
     const badgeEl = hud.querySelector('[data-role="badge"]');
+    const backFeedBtn = hud.querySelector('[data-role="back-feed"]');
     const retryPageBtn = hud.querySelector('[data-role="retry-page"]');
+    const gridToggleBtn = hud.querySelector('[data-role="grid-toggle"]');
     const aspectBtn = hud.querySelector('[data-role="aspect"]');
     const muteBtn = hud.querySelector('[data-role="mute"]');
     const closeBtn = hud.querySelector('[data-role="close"]');
+    const gridTitleEl = gridOverlay.querySelector('[data-role="grid-title"]');
+    const gridBodyEl = gridOverlay.querySelector('[data-role="grid-body"]');
+    const gridCloseBtn = gridOverlay.querySelector('[data-role="grid-close"]');
     let learnedTemplate = null;
     let tgState = { configured: false, autoOnLike: false };
     const tgInFlight = new Set();
@@ -2057,8 +2169,148 @@
       }
     }
 
+    function showResumePillIfNeeded() {
+      if (focusTagLabel) return;
+      if (previousLastSeen && previousLastSeen.id && String(items[0]?.id) !== String(previousLastSeen.id)) {
+        const label = previousLastSeen.title || previousLastSeen.id;
+        resumeBtn.textContent = `Lanjut dari: ${label.slice(0, 28)}${label.length > 28 ? "…" : ""} ⤵`;
+        resumePill.classList.remove("hidden");
+      }
+    }
+
+    async function pullRemoteLastSeen() {
+      if (focusTagLabel) return;
+      const resp = await extSendMessage({ type: "tg_sync_get", host: location.hostname });
+      if (!resp || !resp.ok) return;
+      if (resp.messageId) tgSyncMsgId = resp.messageId;
+      const st = resp.state;
+      if (!st || !st.id) return;
+      const baseHost = location.hostname.replace(/^www\./i, "");
+      if (st.host && st.host.replace(/^www\./i, "") !== baseHost) return;
+      const localTs = (previousLastSeen && Number(previousLastSeen.savedAt)) || 0;
+      if (!previousLastSeen || Number(st.savedAt) > localTs) {
+        previousLastSeen = { id: st.id, title: st.title || st.id, savedAt: Number(st.savedAt || Date.now()) };
+        saveLastSeen(previousLastSeen);
+        // Tandai card bila sudah ada di DOM.
+        feed.querySelectorAll(".tag-last-seen").forEach((el) => el.remove());
+        const idx = items.findIndex((it) => String(it.id) === String(st.id));
+        if (idx >= 0) {
+          const tagsEl = getCard(idx)?.querySelector(".tags");
+          if (tagsEl) {
+            const lsTag = document.createElement("span");
+            lsTag.className = "tag tag-last-seen";
+            lsTag.textContent = "TERAKHIR DILIHAT";
+            tagsEl.appendChild(lsTag);
+          }
+        }
+        showResumePillIfNeeded();
+      }
+    }
+
+    function pushRemoteLastSeen(item, immediate = false) {
+      if (focusTagLabel || !item || !item.id || !tgState.configured) return;
+      const doSend = () => {
+        tgSyncTimer = null;
+        void extSendMessage({
+          type: "tg_sync_set",
+          host: location.hostname.replace(/^www\./i, ""),
+          id: String(item.id),
+          title: String(item.title || item.id).slice(0, 60),
+          savedAt: Date.now(),
+          messageId: tgSyncMsgId,
+        }).then((resp) => {
+          if (resp && resp.ok && resp.messageId) tgSyncMsgId = resp.messageId;
+        });
+      };
+      if (tgSyncTimer) clearTimeout(tgSyncTimer);
+      if (immediate) doSend();
+      else tgSyncTimer = setTimeout(doSend, 8000);
+    }
+
+    async function openTagFocusFeed(tagObj) {
+      if (!tagObj || !tagObj.url) return;
+      if (!isSameOriginUrl(tagObj.url)) {
+        window.open(tagObj.url, "_blank", "noopener,noreferrer");
+        return;
+      }
+      showToast(`Membuka fokus: ${tagObj.label}...`, "info");
+      try {
+        const resp = await fetch(tagObj.url, { credentials: "include" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const html = await resp.text();
+        const doc = new DOMParser().parseFromString(html, "text/html");
+        const parsed = parsePostCardsFromDoc(doc, resp.url || tagObj.url);
+        if (parsed.length === 0) {
+          showToast(`Tidak ada postingan ditemukan untuk tag ${tagObj.label}`, "local");
+          return;
+        }
+        const snap = {
+          ...initialData,
+          items: items.map((it) => ({ ...it })),
+          current_page: currentPage,
+          next_page_url: nextPageUrl,
+          page_path_template: pagePathTemplate,
+          restoreIndex: activeIndex,
+        };
+        const nextUrl = detectNextPageInDoc(doc, resp.url || tagObj.url, new Set([normalizePageUrl(resp.url || tagObj.url)]));
+        const tpl = detectPageTemplateInDoc(doc, resp.url || tagObj.url, nextUrl);
+        window.__scrollFpOpenViewer({
+          source_url: resp.url || tagObj.url,
+          page_title: tagObj.label,
+          current_page: detectCurrentPage(resp.url || tagObj.url),
+          next_page_url: nextUrl,
+          page_path_template: tpl,
+          items: parsed,
+          focusTagLabel: tagObj.label,
+          parentSnapshot: snap,
+        });
+      } catch (err) {
+        showToast(`Gagal membuka tag ${tagObj.label}: ${err && err.message ? err.message : err}`, "err");
+      }
+    }
+
+    function renderOverviewGrid() {
+      gridTitleEl.textContent = `Overview (${items.length} item)${focusTagLabel ? ` · ${focusTagLabel}` : ""}`;
+      gridBodyEl.textContent = "";
+      items.forEach((it, idx) => {
+        const tile = document.createElement("button");
+        tile.type = "button";
+        tile.className = `ov-tile${idx === activeIndex ? " is-active" : ""}`;
+        if (it.thumbnail_url) {
+          const im = document.createElement("img");
+          im.src = it.thumbnail_url;
+          im.loading = "lazy";
+          im.decoding = "async";
+          im.alt = it.title || "";
+          tile.appendChild(im);
+        }
+        const idxEl = document.createElement("span");
+        idxEl.className = "ov-tile-idx";
+        idxEl.textContent = `#${idx + 1}`;
+        const kindEl = document.createElement("span");
+        if (lockedReasons.has(it.id)) {
+          kindEl.className = "ov-tile-kind is-locked";
+          kindEl.textContent = "LOCK";
+        } else if (it.media_kind === "gallery") {
+          kindEl.className = "ov-tile-kind is-gal";
+          kindEl.textContent = `${it.media_count || it.image_urls.length || 1}F`;
+        } else {
+          kindEl.className = "ov-tile-kind";
+          kindEl.textContent = "VID";
+        }
+        tile.append(idxEl, kindEl);
+        tile.addEventListener("click", () => {
+          gridOverlay.classList.add("hidden");
+          scrollToCard(idx);
+        });
+        gridBodyEl.appendChild(tile);
+      });
+    }
+
     function updateHud() {
-      const hostLabel = location.hostname.replace(/^www\./i, "");
+      const hostLabel = focusTagLabel
+        ? `#${focusTagLabel}`
+        : location.hostname.replace(/^www\./i, "");
       const isNarrow = window.innerWidth <= 640;
       const modeSuffix = isLoadingPage
         ? ` · +Hal ${currentPage + 1}`
@@ -2066,7 +2318,7 @@
           ? " · akhir"
           : " · ∞";
       badgeEl.textContent = isNarrow
-        ? `Hal ${currentPage} · ${items.length}${modeSuffix}`
+        ? `${focusTagLabel ? `#${focusTagLabel}` : `Hal ${currentPage}`} · ${items.length}${modeSuffix}`
         : `${hostLabel} · Hal ${currentPage} · ${items.length} item${modeSuffix}`;
       badgeEl.title = `${hostLabel} · Halaman ${currentPage} · ${items.length} item`;
       const showRetry = Boolean(pageLoadError && !isLoadingPage);
@@ -2196,9 +2448,12 @@
         el.textContent = t.label;
         if (t.url) {
           el.href = t.url;
-          el.target = "_blank";
-          el.rel = "noopener noreferrer";
-          el.addEventListener("click", (e) => e.stopPropagation());
+          el.title = `Fokus tag: ${t.label}`;
+          el.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void openTagFocusFeed(t);
+          });
         }
         box.appendChild(el);
       });
@@ -3104,7 +3359,7 @@
 
         syncKindTag(card, item);
 
-        // Tangani card GALERI juga (sebelumnya dilewati sehingga gagal/terkunci/belum ter-resolve tidak pernah diproses!).
+        // Tangani card GALERI: aktif resolve + Auto-Clean DOM saat jauh di luar layar (hemat RAM HP!).
         if (!video) {
           if (idx === targetIdx) {
             if (isResolved(item)) {
@@ -3120,6 +3375,24 @@
             } else if (item.detail_url) {
               setStatusPill(card, "Memuat galeri...");
               void ensureResolved(idx);
+            }
+          }
+          if (dist <= 12) {
+            const tr = card.querySelector(".gallery-track");
+            if (tr && !tr.children.length) {
+              renderGallerySlide(card, item, gallerySlideById.get(item.id) || 0);
+            }
+          } else {
+            // Lepas node <img> galeri yang jauh dari layar agar RAM tetap ringan saat scroll 100+ post.
+            const tr = card.querySelector(".gallery-track");
+            if (tr && tr.children.length) {
+              tr.textContent = "";
+              delete tr.dataset.sig;
+            }
+            const st = card.querySelector(".gallery-strip");
+            if (st && st.children.length) {
+              st.textContent = "";
+              delete st.dataset.sig;
             }
           }
           return;
@@ -3172,11 +3445,12 @@
       activeIndex = clamped;
 
       // Simpan posisi terakhir dilihat hanya setelah user benar-benar mulai scroll (agar tidak menimpa bookmark saat baru buka).
-      if (clamped > 0 && !isResumingLastSeen) {
+      if (clamped > 0 && !isResumingLastSeen && !focusTagLabel) {
         allowTrackLastSeen = true;
       }
-      if (allowTrackLastSeen && !isResumingLastSeen && items[clamped]) {
+      if (allowTrackLastSeen && !isResumingLastSeen && !focusTagLabel && items[clamped]) {
         saveLastSeen(items[clamped]);
+        pushRemoteLastSeen(items[clamped], false);
       }
 
       // Hentikan video lama seketika agar tidak beradu decode/bandwidth saat swipe.
@@ -3385,7 +3659,19 @@
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        closeViewer();
+        if (!gridOverlay.classList.contains("hidden")) {
+          gridOverlay.classList.add("hidden");
+        } else {
+          closeViewer();
+        }
+      } else if (e.key.toLowerCase() === "g") {
+        e.preventDefault();
+        if (gridOverlay.classList.contains("hidden")) {
+          renderOverviewGrid();
+          gridOverlay.classList.remove("hidden");
+        } else {
+          gridOverlay.classList.add("hidden");
+        }
       } else if (e.key === "ArrowDown" || e.key.toLowerCase() === "j") {
         e.preventDefault();
         scrollToCard(activeIndex + 1);
@@ -3428,6 +3714,7 @@
       if (toastTimer) clearTimeout(toastTimer);
       if (activateTimer) clearTimeout(activateTimer);
       if (prefetchTimer) clearTimeout(prefetchTimer);
+      if (tgSyncTimer) clearTimeout(tgSyncTimer);
       window.removeEventListener("keydown", onKeyDown, true);
       feed.querySelectorAll("video").forEach((v) => {
         v.pause();
@@ -3439,14 +3726,32 @@
     }
 
     function closeViewer() {
-      if (allowTrackLastSeen && items[activeIndex]) {
+      try {
+        sessionStorage.removeItem(autoOpenSessionKey);
+      } catch {
+        // ignore
+      }
+      if (allowTrackLastSeen && !focusTagLabel && items[activeIndex]) {
         saveLastSeen(items[activeIndex]);
+        pushRemoteLastSeen(items[activeIndex], true);
       }
       cleanup();
       host.remove();
     }
 
     host.__scrollFpCleanup = cleanup;
+    if (backFeedBtn && parentSnapshot) {
+      backFeedBtn.addEventListener("click", () => {
+        window.__scrollFpOpenViewer(parentSnapshot);
+      });
+    }
+    gridToggleBtn.addEventListener("click", () => {
+      renderOverviewGrid();
+      gridOverlay.classList.remove("hidden");
+    });
+    gridCloseBtn.addEventListener("click", () => {
+      gridOverlay.classList.add("hidden");
+    });
     retryPageBtn.addEventListener("click", () => {
       pageLoadError = "";
       void loadNextPage();
@@ -3473,13 +3778,15 @@
     document.body.appendChild(host);
     updateHud();
     void refreshLearnedTemplate();
-    void refreshTelegramState();
-    activateIndex(0);
-    // Tampilkan pill "Lanjut dari ..." bila ada posisi terakhir dilihat & bukan item paling atas.
-    if (previousLastSeen && previousLastSeen.id && String(items[0]?.id) !== String(previousLastSeen.id)) {
-      const label = previousLastSeen.title || previousLastSeen.id;
-      resumeBtn.textContent = `Lanjut dari: ${label.slice(0, 28)}${label.length > 28 ? "…" : ""} ⤵`;
-      resumePill.classList.remove("hidden");
+    void refreshTelegramState().then(() => void pullRemoteLastSeen());
+    const startIdx = Number.isInteger(initialData.restoreIndex)
+      ? Math.max(0, Math.min(items.length - 1, initialData.restoreIndex))
+      : 0;
+    activateIndex(startIdx);
+    if (startIdx > 0) {
+      setTimeout(() => getCard(startIdx)?.scrollIntoView({ behavior: "instant", block: "start" }), 30);
+    } else {
+      showResumePillIfNeeded();
     }
     feed.focus();
 
