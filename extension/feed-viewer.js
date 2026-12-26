@@ -2181,7 +2181,12 @@
     async function pullRemoteLastSeen() {
       if (focusTagLabel) return;
       const resp = await extSendMessage({ type: "tg_sync_get", host: location.hostname });
-      if (!resp || !resp.ok) return;
+      if (!resp || !resp.ok) {
+        if (resp && resp.error && resp.error !== "not_configured") {
+          console.warn("[ScrollFp] tg_sync_get gagal:", resp.error);
+        }
+        return;
+      }
       if (resp.messageId) tgSyncMsgId = resp.messageId;
       const st = resp.state;
       if (!st || !st.id) return;
@@ -2208,7 +2213,7 @@
     }
 
     function pushRemoteLastSeen(item, immediate = false) {
-      if (focusTagLabel || !item || !item.id || !tgState.configured) return;
+      if (focusTagLabel || !item || !item.id) return;
       const doSend = () => {
         tgSyncTimer = null;
         void extSendMessage({
@@ -2219,12 +2224,20 @@
           savedAt: Date.now(),
           messageId: tgSyncMsgId,
         }).then((resp) => {
-          if (resp && resp.ok && resp.messageId) tgSyncMsgId = resp.messageId;
+          if (resp && resp.ok) {
+            if (resp.messageId) tgSyncMsgId = resp.messageId;
+            console.log("[ScrollFp] sync lastSeen OK:", resp.mode, item.id);
+          } else if (resp && resp.error && resp.error !== "not_configured") {
+            console.warn("[ScrollFp] sync lastSeen gagal:", resp.error);
+            if (!immediate && document.getElementById(HOST_ID)) {
+              showToast(`Sync terakhir dilihat gagal: ${resp.error}`, "err");
+            }
+          }
         });
       };
       if (tgSyncTimer) clearTimeout(tgSyncTimer);
       if (immediate) doSend();
-      else tgSyncTimer = setTimeout(doSend, 8000);
+      else tgSyncTimer = setTimeout(doSend, 5000);
     }
 
     async function openTagFocusFeed(tagObj) {

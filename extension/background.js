@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const EXT_NAME = "ScrollFp Bridge";
-const EXT_VERSION = "3.0";
+const EXT_VERSION = "3.1";
 const MEDIA_URL_RE = /\.(?:m3u8|mp4|webm|m4v|mpd)(?:[?#]|$)/i;
 const IGNORE_SEG_RE = /\.(?:ts|m4s|vtt|srt|jpg|jpeg|png|webp|gif|svg|woff2?|css|js)(?:[?#]|$)/i;
 function replaceIdDeep(val, postId) {
@@ -1354,12 +1354,13 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           return;
         }
         const newMsgId = sent.data.result.message_id;
-        await tgPostJson(baseApi, "pinChatMessage", {
+        const pinRes = await tgPostJson(baseApi, "pinChatMessage", {
           chat_id: chatId,
           message_id: newMsgId,
           disable_notification: true,
-        }).catch(() => {});
-        sendResponse({ ok: true, messageId: newMsgId, mode: "pinned" });
+        });
+        console.log("[ScrollFp] tg_sync_set sent:", newMsgId, "pin:", pinRes.ok);
+        sendResponse({ ok: true, messageId: newMsgId, mode: "pinned", pinned: Boolean(pinRes.ok) });
         return;
       }
 
