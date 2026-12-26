@@ -2220,7 +2220,9 @@
           type: "tg_sync_set",
           host: location.hostname.replace(/^www\./i, ""),
           id: String(item.id),
-          title: String(item.title || item.id).slice(0, 60),
+          title: String(item.title || item.id).slice(0, 80),
+          detail_url: String(item.detail_url || `https://${location.hostname}/post/${item.id}/`),
+          media_kind: item.media_kind || "video",
           savedAt: Date.now(),
           messageId: tgSyncMsgId,
         }).then((resp) => {

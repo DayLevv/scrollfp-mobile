@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const EXT_NAME = "ScrollFp Bridge";
-const EXT_VERSION = "3.1";
+const EXT_VERSION = "3.2";
 const MEDIA_URL_RE = /\.(?:m3u8|mp4|webm|m4v|mpd)(?:[?#]|$)/i;
 const IGNORE_SEG_RE = /\.(?:ts|m4s|vtt|srt|jpg|jpeg|png|webp|gif|svg|woff2?|css|js)(?:[?#]|$)/i;
 function replaceIdDeep(val, postId) {
@@ -1272,6 +1272,37 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
         const pinned = r.data.result.pinned_message;
         const text = String((pinned && (pinned.text || pinned.caption)) || "");
+        const entities = Array.isArray(pinned && pinned.entities) ? pinned.entities : [];
+
+        // Format baru: metadata disimpan rapi di link "Buka postingan" (#sfp=<timestamp>).
+        const syncLink = entities.find(
+          (e) => e && e.type === "text_link" && typeof e.url === "string" && e.url.includes("#sfp="),
+        );
+        if (syncLink) {
+          try {
+            const u = new URL(syncLink.url);
+            const tMatch = syncLink.url.match(/#sfp=(\d+)/);
+            const idMatch = u.pathname.match(/\/(?:post|p|video|gallery)\/(\d+)/i) || text.match(/#(\d{2,})/);
+            const titleLine = (text.split(/\r?\n/).find((l) => /^[🎬🖼]\s+/.test(l.trim())) || "")
+              .replace(/^[🎬🖼]\s+/, "")
+              .trim();
+            sendResponse({
+              ok: true,
+              messageId: pinned.message_id,
+              state: {
+                host: u.hostname.replace(/^www\./i, ""),
+                id: idMatch ? idMatch[1] : "",
+                title: titleLine || (idMatch ? idMatch[1] : ""),
+                savedAt: tMatch ? Number(tMatch[1]) : 0,
+              },
+            });
+            return;
+          } catch {
+            // fallback ke format lama di bawah
+          }
+        }
+
+        // Kompatibilitas format lama [sfp:{...}]
         const m = text.match(/\[sfp:(\{[^\]]+\})\]/);
         if (!m) {
           sendResponse({ ok: true, state: null, messageId: pinned ? pinned.message_id : null });
@@ -1305,25 +1336,51 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
         }
         const host = String(msg.host || "").replace(/^www\./i, "");
         const id = String(msg.id || "");
-        const title = String(msg.title || id).slice(0, 60);
+        const title = String(msg.title || id).slice(0, 80);
         const savedAt = Number(msg.savedAt || Date.now());
         if (!id) {
           sendResponse({ ok: false, error: "empty_id" });
           return;
         }
         const baseApi = `https://api.telegram.org/bot${token}`;
-        const marker = `[sfp:${JSON.stringify({ h: host, id, title, t: savedAt })}]`;
-        const syncText =
-          `📌 <b>Terakhir Dilihat</b> · <code>${escapeTgHtml(host)}</code>\n` +
-          `<b>${escapeTgHtml(title)}</b> (ID: <code>${escapeTgHtml(id)}</code>)\n` +
-          `<code>${escapeTgHtml(marker)}</code>`;
+        const rawUrl = String(msg.detail_url || `https://${host}/post/${id}/`).split("#")[0];
+        const linkWithTs = `${rawUrl}#sfp=${savedAt}`;
+        const icon = msg.media_kind === "gallery" ? "🖼" : "🎬";
+        let timeStr = "";
+        try {
+          timeStr = new Date(savedAt).toLocaleString("id-ID", {
+            day: "2-digit",
+            month: "short",
+            year: "numeric",
+            hour: "2-digit",
+            minute: "2-digit",
+          });
+        } catch {
+          // ignore
+        }
+        const syncText = [
+          "📌 <b>Terakhir Dilihat</b>",
+          "",
+          `${icon} <b>${escapeTgHtml(title)}</b>`,
+          `🌐 ${escapeTgHtml(host)}  •  #${escapeTgHtml(id)}  •  Laptop`,
+          timeStr ? `🕒 ${escapeTgHtml(timeStr)}` : "",
+          "",
+          `🔗 <a href="${escapeTgHtml(linkWithTs)}">Buka postingan</a>`,
+        ]
+          .filter((l, i, arr) => l !== "" || (i > 0 && arr[i - 1] !== ""))
+          .join("\n");
 
         let pinMsgId = msg.messageId || null;
         if (!pinMsgId) {
           const chatRes = await tgPostJson(baseApi, "getChat", { chat_id: chatId });
           const pinned = chatRes.ok && chatRes.data.result ? chatRes.data.result.pinned_message : null;
           const pinnedText = String((pinned && (pinned.text || pinned.caption)) || "");
-          if (pinned && pinnedText.includes("[sfp:")) {
+          const pinnedEntities = Array.isArray(pinned && pinned.entities) ? pinned.entities : [];
+          const hasMarker =
+            pinnedText.includes("[sfp:") ||
+            pinnedText.startsWith("📌 Terakhir Dilihat") ||
+            pinnedEntities.some((e) => e && typeof e.url === "string" && e.url.includes("#sfp="));
+          if (pinned && hasMarker) {
             pinMsgId = pinned.message_id;
           }
         }
