@@ -1,0 +1,2 @@
+# Letakkan libmpv-2.dll (x64 Windows) di folder ini sebelum build Tauri dengan `--features mpv-native`.
+# Periksa kepatuhan lisensi LGPLv3/GPL sesuai build libmpv/FFmpeg yang Anda pilih.

@@ -1,0 +1,9 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Default capability for Scroll Feed Player",
+  "windows": ["main"],
+  "permissions": [
+    "core:default"
+  ]
+}

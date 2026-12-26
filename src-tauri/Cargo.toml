@@ -1,0 +1,30 @@
+[package]
+name = "scroll-feed-player"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight Tauri 2.0 vertical video feed player powered by libmpv"
+
+[lib]
+name = "scroll_feed_player_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "net", "io-util"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "http2"] }
+thiserror = "2"
+scraper = "0.22"
+regex = "1"
+
+# Integrasi native libmpv (aktifkan dengan `--features mpv-native` setelah libmpv-2.dll tersedia).
+# Catatan lisensi: pastikan build libmpv/FFmpeg sesuai pilihan lisensi (LGPL vs GPL).
+libmpv2 = { version = "4", optional = true }
+
+[features]
+default = []
+mpv-native = ["dep:libmpv2"]

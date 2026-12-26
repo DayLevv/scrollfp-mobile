@@ -1,0 +1,98 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ScrollFp Bridge</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="hdr">
+      <div class="brand">
+        <span id="status-dot" class="dot"></span>
+        <span>ScrollFp Bridge</span>
+      </div>
+      <span id="status-text" class="badge">Mengecek...</span>
+    </header>
+
+    <section class="card">
+      <div class="label">Tab Aktif</div>
+      <div id="tab-title" class="tab-title">-</div>
+      <div id="tab-host" class="tab-host">-</div>
+      <div id="sniff-badge" class="sniff hidden">0 stream terdeteksi</div>
+    </section>
+
+    <section class="card">
+      <div class="label">Mode Ekstraksi</div>
+      <div class="mode-grid">
+        <button class="mode-btn is-active" data-mode="auto" type="button">Auto</button>
+        <button class="mode-btn" data-mode="feed" type="button">Feed</button>
+        <button class="mode-btn" data-mode="video" type="button">Video</button>
+        <button class="mode-btn" data-mode="gallery" type="button">Galeri</button>
+      </div>
+
+      <label class="toggle-row">
+        <input id="opt-cookies" type="checkbox" checked />
+        <span>Sertakan cookie &amp; Referer sesi (untuk libmpv)</span>
+      </label>
+
+      <label class="toggle-row">
+        <input id="opt-autosync" type="checkbox" />
+        <span id="autosync-label">Auto-sync domain ini saat halaman dibuka</span>
+      </label>
+    </section>
+
+    <section class="actions">
+      <button id="btn-intab" class="btn btn-intab" type="button">Buka Feed di Tab Ini (Tanpa Desktop)</button>
+      <button id="btn-replace" class="btn btn-primary" type="button">Kirim &amp; Ganti Feed</button>
+      <div class="actions-row">
+        <button id="btn-append" class="btn" type="button">Tambah ke Feed</button>
+        <button id="btn-sniff" class="btn" type="button">Kirim Stream</button>
+      </div>
+    </section>
+
+    <div id="feedback" class="feedback hidden"></div>
+
+    <details class="settings">
+      <summary>Pengaturan Bridge</summary>
+      <div class="settings-body">
+        <label class="field">
+          <span>Port Localhost</span>
+          <input id="inp-port" type="number" min="1" max="65535" value="47821" />
+        </label>
+        <label class="field">
+          <span>Token Opsional (<code>SCROLLFP_BRIDGE_TOKEN</code>)</span>
+          <input id="inp-token" type="password" placeholder="Kosongkan jika tidak dipakai" />
+        </label>
+        <div class="actions-row">
+          <button id="btn-save" class="btn btn-small" type="button">Simpan</button>
+          <button id="btn-clear" class="btn btn-small btn-danger" type="button">Kosongkan Feed</button>
+        </div>
+      </div>
+    </details>
+
+    <details class="settings" style="margin-top: 8px;">
+      <summary>Telegram Sync (HP / Cloud Bookmark)</summary>
+      <div class="settings-body">
+        <label class="field">
+          <span>Bot Token (dari <code>@BotFather</code>)</span>
+          <input id="inp-tg-token" type="password" placeholder="123456:ABC-DEF..." />
+        </label>
+        <label class="field">
+          <span>Chat ID / Channel ID</span>
+          <input id="inp-tg-chat" type="text" placeholder="Mis. 123456789 atau -100..." />
+        </label>
+        <label class="toggle-row">
+          <input id="opt-tg-auto" type="checkbox" />
+          <span>Auto-kirim ke Telegram setiap kali Like berhasil</span>
+        </label>
+        <div class="actions-row">
+          <button id="btn-tg-save" class="btn btn-small" type="button">Simpan</button>
+          <button id="btn-tg-test" class="btn btn-small btn-primary" type="button">Tes Kirim</button>
+        </div>
+      </div>
+    </details>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

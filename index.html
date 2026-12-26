@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="id">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Scroll Feed Player</title>
+    <link rel="stylesheet" href="/src/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <!-- Top HUD minimal -->
+      <header class="hud-top">
+        <div class="hud-brand">
+          <span class="dot"></span>
+          <span>Scroll Feed</span>
+          <span id="runtime-badge" class="badge">Preview</span>
+        </div>
+        <div class="hud-actions">
+          <button id="new-posts-btn" class="hud-btn hud-btn-new hidden" type="button" title="Muat post terbaru">
+            0 baru
+          </button>
+          <button id="next-page-btn" class="hud-btn hidden" type="button" title="Muat halaman berikutnya (N)">
+            Hal berikutnya ›
+          </button>
+          <button id="refresh-feed-btn" class="hud-btn" type="button" title="Cek post terbaru (R)">
+            Refresh
+          </button>
+          <button id="toggle-bridge-btn" class="hud-btn hud-btn-ext" type="button" title="Status Extension Bridge (E)">
+            <span id="ext-dot" class="ext-dot"></span>
+            Ext
+          </button>
+          <button id="toggle-aspect-btn" class="hud-btn" type="button" title="Toggle Fit / Fill (F)">
+            Mode: Fit
+          </button>
+          <button id="toggle-pool-btn" class="hud-btn" type="button" title="Tampilkan Debug Pool (D)">
+            Pool
+          </button>
+        </div>
+      </header>
+
+      <!-- Vertical snap feed container -->
+      <main id="feed-container" class="feed-container" tabindex="0" aria-label="Feed video vertikal"></main>
+
+      <!-- Panel status Extension Bridge -->
+      <aside id="bridge-panel" class="pool-panel bridge-panel hidden" aria-live="polite">
+        <div class="pool-title">Extension Bridge</div>
+        <div id="bridge-info" class="bridge-info"></div>
+        <div class="bridge-actions">
+          <button id="load-demo-btn" class="hud-btn bridge-action-btn" type="button">Muat Demo</button>
+          <button id="clear-feed-btn" class="hud-btn bridge-action-btn" type="button">Kosongkan</button>
+        </div>
+        <div class="bridge-hint">
+          Muat folder <code>extension/</code> lewat <code>chrome://extensions</code> (Developer Mode → Load unpacked), lalu buka situs web dan klik ikon <strong>ScrollFp Bridge</strong>.
+        </div>
+      </aside>
+
+      <!-- Panel diagnostik pool 3-slot & antrean prefetch -->
+      <aside id="pool-panel" class="pool-panel" aria-live="polite">
+        <div class="pool-title">Player Pool (3 Slot)</div>
+        <div id="pool-slots" class="pool-slots"></div>
+        <div class="pool-title pool-subtitle">Antrean Prefetch (N+1..N+4)</div>
+        <div id="prefetch-list" class="prefetch-list"></div>
+      </aside>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

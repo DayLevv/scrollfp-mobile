@@ -1,0 +1,41 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Scroll Feed Player",
+  "version": "0.1.0",
+  "identifier": "com.scrollfeed.player",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "title": "Scroll Feed Player",
+        "width": 1280,
+        "height": 720,
+        "minWidth": 640,
+        "minHeight": 420,
+        "resizable": true,
+        "transparent": true,
+        "decorations": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' data: https:; img-src 'self' data: blob: https: http: http://127.0.0.1:*; media-src 'self' data: blob: https: http:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*; style-src 'self' 'unsafe-inline';"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "icon": [
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": [
+      "binaries/libmpv-2.dll",
+      "binaries/cacert.pem"
+    ]
+  }
+}
