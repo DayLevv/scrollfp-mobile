@@ -15,7 +15,7 @@ const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 const TAG_NOISE_RE =
-  /^(?:report|upload|terms|contacts?|home|news|follow|gallery|idols?|japanese|account|login|register|signup|help|en|id|next|prev|back|more|share|like|unlike|fav|save|comment|comments|video|videos|photo|photos|image|images|all|new|top|hot|best|exclusive content)$/i;
+  /^(?:report|upload|terms|contacts?|home|news|follow|gallery|idols?|japanese|account|login|register|signup|help|en|id|next|prev|back|more|share|like|unlike|fav|save|comment|comments|video|videos|photo|photos|image|images|all|new|top|hot|best|exclusive content|profile|view profile|go to profile|creator(?:'s)? profile|author(?:'s)? profile|user(?:'s)? profile)$/i;
 
 const UNPUBLIC_RE =
   /\b(?:unpubli(?:sh|shed|c|ked)|not\s+published|hidden\s+post|draft\s+post|private\s+(?:content|post|video|gallery))\b|hides?\s+this\s+(?:image|video|post)\s+from\s+public\s+view/i;
@@ -493,6 +493,18 @@ function extractMetaContent(html, propOrName) {
   return mr ? decodeEntities(mr[1]).trim() : "";
 }
 
+function pickBetterRating(current, candidate) {
+  const cur = String(current || "").trim();
+  const next = String(candidate || "").trim();
+  if (!next) return cur;
+  if (!cur) return next;
+  const curIsDec = cur.includes(".");
+  const nextIsDec = next.includes(".");
+  // Prefer decimal score (e.g. 4.32) over bare integer (e.g. 3) from vote wrappers.
+  if (curIsDec && !nextIsDec) return cur;
+  return next;
+}
+
 export function extractStatsFromHtml(html) {
   const raw = String(html || "");
   let rating = "";
@@ -504,22 +516,27 @@ export function extractStatsFromHtml(html) {
   const dl = raw.match(/\bdata-(?:likes?|like-count|favs?|fav-count|votes?|upvotes?)\s*=\s*["'](\d{1,7})["']/i);
   if (dl) likes = dl[1];
 
-  // 2. Rating / score elements (exact site value, e.g. 4.32, 18.75, -1.5 — no 0..10 cap!)
-  if (!rating) {
-    const rMatch = raw.match(
-      /class=["'][^"']*\b(?:rating|score|vote-score|post-rating|post-score|rate|rating-value|post-votes-rating)\b[^"']*["'][^>]*>([\s\S]{0,80}?)<\/[a-z]+>/i,
-    );
-    if (rMatch) {
-      const txt = stripTags(rMatch[1]).match(/(-?\d+(?:\.\d{1,2})?)/);
-      if (txt && Number.isFinite(Number(txt[1])) && Math.abs(Number(txt[1])) < 100000) rating = txt[1];
+  // 2. Rating / score elements (prefer decimal e.g. 4.32, 18.75, -1.5 over whole integer!)
+  if (!rating || !rating.includes(".")) {
+    const rRe =
+      /class=["'][^"']*\b(?:rating|score|vote-score|post-rating|post-score|rate|rating-value|post-votes-rating)\b[^"']*["'][^>]*>([\s\S]{0,80}?)<\/[a-z]+>/gi;
+    let rm;
+    while ((rm = rRe.exec(raw)) !== null) {
+      const txt = stripTags(rm[1]).match(/(-?\d+(?:\.\d{1,2})?)/);
+      if (txt && Number.isFinite(Number(txt[1])) && Math.abs(Number(txt[1])) < 100000) {
+        rating = pickBetterRating(rating, txt[1]);
+        if (rating.includes(".")) break;
+      }
     }
   }
   // Fallback: idolfap-style vote bar decimal number (e.g. arrow-up + 4.32 / 14.85 / -2.1)
-  if (!rating) {
+  if (!rating || !rating.includes(".")) {
     const vMatch = raw.match(
       /(?:vote|rate|up|arrow-up|icon-up|thumbs-up)[^>]*>[\s\S]{0,100}?(-?\d{1,5}\.\d{1,2})\b/i,
     );
-    if (vMatch && Number.isFinite(Number(vMatch[1]))) rating = vMatch[1];
+    if (vMatch && Number.isFinite(Number(vMatch[1]))) {
+      rating = pickBetterRating(rating, vMatch[1]);
+    }
   }
 
   // 3. Like / favorite / upvote count elements
@@ -769,7 +786,7 @@ export function enrichPostFromDetail(post, detailHtml, detailUrl, httpStatus = 2
     updated.tags = mergeTags(post.tags, detailTags);
   }
   const detailStats = extractStatsFromHtml(detailHtml);
-  if (detailStats.rating) updated.rating = detailStats.rating;
+  if (detailStats.rating) updated.rating = pickBetterRating(updated.rating, detailStats.rating);
   if (detailStats.likes) updated.likes = detailStats.likes;
   const ogTitle = extractMetaContent(detailHtml, "og:title");
   if (ogTitle && (updated.title === updated.id || updated.title.length < 4)) {
@@ -1937,7 +1954,7 @@ async function run() {
           const dRes = await fetchPage(item.detail_url, { cookie, referer: `https://${item.host}/` });
           if (dRes.ok) {
             const dStats = extractStatsFromHtml(dRes.html);
-            if (dStats.rating) fresh.rating = dStats.rating;
+            if (dStats.rating) fresh.rating = pickBetterRating(fresh.rating, dStats.rating);
             if (dStats.likes) fresh.likes = dStats.likes;
           }
         } catch {

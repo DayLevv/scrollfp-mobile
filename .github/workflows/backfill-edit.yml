@@ -1,0 +1,38 @@
+name: Backfill Edit Channel (One-Shot)
+
+on:
+  workflow_dispatch:
+    inputs:
+      fetch_stats:
+        description: "Ambil Rating & Likes terbaru langsung dari idolfap.com"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  edit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Edit all 31 posts in IdolFap Feed
+        env:
+          TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
+          IDOLFAP_COOKIE: ${{ secrets.IDOLFAP_COOKIE }}
+          FETCH_STATS: ${{ github.event.inputs.fetch_stats || 'true' }}
+        run: |
+          ARGS="--export notifier/backfill-idolfap.json --chat-id -1005632461579"
+          if [ "$FETCH_STATS" = "true" ]; then
+            ARGS="$ARGS --fetch-stats"
+          fi
+          node notifier/backfill-edit.mjs $ARGS
