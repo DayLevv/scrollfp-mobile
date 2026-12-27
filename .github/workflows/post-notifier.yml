@@ -1,0 +1,73 @@
+name: Scroll Fap Radar & Alert (idolfap & idolfake)
+
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+    inputs:
+      send_latest:
+        description: "Kirim 1 postingan terbaru sebagai tes (saat baseline pertama)"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: post-notifier
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+        with:
+          path: repo
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Load state from notifier-state branch
+        run: |
+          mkdir -p state
+          if git -C repo ls-remote --exit-code --heads origin notifier-state >/dev/null 2>&1; then
+            git -C repo fetch --depth=1 origin notifier-state
+            git -C repo show FETCH_HEAD:state.json > state/state.json || true
+          fi
+
+      - name: Check new posts & send Telegram notifications
+        env:
+          TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
+          TG_RADAR_CHAT_ID: ${{ secrets.TG_RADAR_CHAT_ID }}
+          TG_ALERT_BOT_TOKEN: ${{ secrets.TG_ALERT_BOT_TOKEN }}
+          TG_ALERT_CHAT_ID: ${{ secrets.TG_ALERT_CHAT_ID }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          IDOLFAP_COOKIE: ${{ secrets.IDOLFAP_COOKIE }}
+          IDOLFAKE_COOKIE: ${{ secrets.IDOLFAKE_COOKIE }}
+          SEND_LATEST: ${{ github.event.inputs.send_latest || 'false' }}
+        run: node repo/notifier/check-posts.mjs --config repo/notifier/config.json --state state/state.json
+
+      - name: Save state to notifier-state branch
+        if: always()
+        run: |
+          if [ ! -f state/state.json ]; then
+            echo "No state file generated, skipping save."
+            exit 0
+          fi
+          mkdir -p state-repo
+          cp state/state.json state-repo/state.json
+          cd state-repo
+          git init -b notifier-state
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add state.json
+          git commit -m "Update notifier state"
+          git remote add origin "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git"
+          git push --force origin notifier-state

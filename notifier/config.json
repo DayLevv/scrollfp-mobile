@@ -1,0 +1,23 @@
+{
+  "sites": [
+    {
+      "host": "idolfap.com",
+      "name": "IdolFap",
+      "urls": ["https://idolfap.com/"],
+      "cookieEnv": "IDOLFAP_COOKIE"
+    },
+    {
+      "host": "idolfake.org",
+      "name": "IdolFake",
+      "urls": ["https://idolfake.org/"],
+      "cookieEnv": "IDOLFAKE_COOKIE"
+    }
+  ],
+  "mode": "all",
+  "watchlist": [],
+  "statuses": ["public", "locked", "unpublic"],
+  "maxNotifyPerRun": 15,
+  "maxSeenIds": 400,
+  "errorAlertCooldownHours": 6,
+  "enableTelegramCommands": true
+}

@@ -1,5 +1,5 @@
 // ==UserScript==
-// @name         ScrollFp Mobile Feed Viewer
+// @name         ScrollFjKLp Mobile Feed Viewer
 // @namespace    https://scrollfp.local/
 // @version      3.4
 // @updateURL    https://raw.githubusercontent.com/DayLevv/scrollfp-mobile/main/extension/scrollfp-mobile.meta.js

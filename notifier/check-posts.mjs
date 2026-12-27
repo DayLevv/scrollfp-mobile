@@ -1,0 +1,1218 @@
+#!/usr/bin/env node
+/**
+ * ScrollFp 24/7 Post Notifier (zero-dependency Node.js 20+)
+ * Checks idolfap.com & idolfake.org for new posts (public/unlock, locked/exclusive, unpublic/private),
+ * supports tag/idol filtering & live Telegram bot commands, and sends notifications to Telegram.
+ */
+
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const DEFAULT_UA =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+
+const TAG_NOISE_RE =
+  /^(?:report|upload|terms|contacts?|home|news|follow|gallery|idols?|japanese|account|login|register|signup|help|en|id|next|prev|back|more|share|like|unlike|fav|save|comment|comments|video|videos|photo|photos|image|images|all|new|top|hot|best|exclusive content)$/i;
+
+const UNPUBLIC_RE =
+  /\b(?:unpubli(?:sh|shed|c|ked)|not\s+published|hidden\s+post|draft\s+post|private\s+(?:content|post|video|gallery))\b|hides?\s+this\s+(?:image|video|post)\s+from\s+public\s+view/i;
+
+const LOCKED_RE =
+  /\b(?:exclusive\s+content|access\s+to\s+hidden\s+materials|members[- ]only|premium[- ]only|vip[- ]only|paywall|locked\s+content|subscriber[- ]only)\b|subscribe\s+to\s+(?:view|unlock|watch)|(?:class|id)=["'][^"']*\b(?:icon-lock|fa-lock|is-locked|tag-locked|post-locked|exclusive-badge|locked-badge|lock-overlay|private-badge|unpublic-badge)\b/i;
+
+const STATUS_META = {
+  public: { emoji: "🔓", label: "Publik / Unlock" },
+  locked: { emoji: "🔒", label: "Terkunci / Eksklusif" },
+  unpublic: { emoji: "👁️‍🗨️", label: "Unpublik / Privat" },
+};
+
+function parseArgs(argv) {
+  const args = {
+    config: "notifier/config.json",
+    state: "notifier/state.json",
+    dryRun: false,
+    writeState: false,
+    sendLatest: process.env.SEND_LATEST === "true",
+    fixtures: {},
+  };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === "--config" && argv[i + 1]) args.config = argv[++i];
+    else if (a === "--state" && argv[i + 1]) args.state = argv[++i];
+    else if (a === "--dry-run") args.dryRun = true;
+    else if (a === "--write-state") args.writeState = true;
+    else if (a === "--send-latest") args.sendLatest = true;
+    else if (a === "--fixture" && argv[i + 1]) {
+      const pair = argv[++i];
+      const eq = pair.indexOf("=");
+      if (eq > 0) args.fixtures[pair.slice(0, eq).toLowerCase()] = pair.slice(eq + 1);
+    }
+  }
+  return args;
+}
+
+function readJson(filePath, fallback) {
+  try {
+    if (!fs.existsSync(filePath)) return fallback;
+    return JSON.parse(fs.readFileSync(filePath, "utf8"));
+  } catch (err) {
+    console.warn(`[warn] Gagal baca JSON ${filePath}:`, err.message);
+    return fallback;
+  }
+}
+
+function writeJson(filePath, data) {
+  fs.mkdirSync(path.dirname(path.resolve(filePath)), { recursive: true });
+  fs.writeFileSync(filePath, JSON.stringify(data, null, 2) + "\n", "utf8");
+}
+
+function cleanTelegramToken(raw) {
+  let t = String(raw || "").trim().replace(/\s+/g, "");
+  t = t.replace(/^https?:\/\/api\.telegram\.org\/bot/i, "");
+  t = t.replace(/^bot(?=\d+:)/i, "");
+  return t;
+}
+
+function buildTelegramApi(rawToken, rawChatId) {
+  const token = cleanTelegramToken(rawToken);
+  const chatId = String(rawChatId || "").trim().replace(/\s+/g, "");
+  if (!token || !chatId) return null;
+  return { token, chatId, baseApi: `https://api.telegram.org/bot${token}` };
+}
+
+function isTokenAuthError(status, description = "") {
+  return status === 401 || status === 404 || /unauthorized|not found|invalid token/i.test(String(description));
+}
+
+function humanizeTgError(status, description = "") {
+  const desc = String(description || "").trim();
+  if (status === 401 || /unauthorized/i.test(desc)) return `Token Telegram ditolak/revoked (HTTP ${status})`;
+  if (status === 404 || /^not found$/i.test(desc)) return `Token Telegram tidak valid / salah format (HTTP ${status})`;
+  if (/chat not found/i.test(desc)) return `Chat ID tidak ditemukan — pastikan bot sudah di-/start atau jadi admin`;
+  if (/conflict/i.test(desc)) return `Konflik getUpdates (webhook aktif atau bot dipakai 2 proses)`;
+  return desc ? `${desc} (HTTP ${status})` : `Telegram HTTP ${status}`;
+}
+
+async function sendAlert(alertBot, state, key, title, detail, cooldownMs, cooldownHours) {
+  if (!alertBot) return false;
+  if (!state.alertCooldowns || typeof state.alertCooldowns !== "object") state.alertCooldowns = {};
+  const now = Date.now();
+  const lastAt = Number(state.alertCooldowns[key] || 0);
+  if (lastAt && now - lastAt < cooldownMs) {
+    console.log(`[alert-throttled] ${key}`);
+    return false;
+  }
+  const text = [
+    `🚨 <b>Scroll Fap Alert — ${escapeHtml(title)}</b>`,
+    escapeHtml(detail),
+    "",
+    `<i>Peringatan sejenis dibatasi tiap ${cooldownHours} jam.</i>`,
+  ].join("\n");
+  try {
+    const r = await tgCall(alertBot.baseApi, "sendMessage", {
+      chat_id: alertBot.chatId,
+      text,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+    if (r.ok) {
+      state.alertCooldowns[key] = now;
+      console.log(`[alert-sent] ${key}`);
+      return true;
+    }
+    console.error(`[alert-fail] ${key}: ${humanizeTgError(r.status, r.data?.description)}`);
+  } catch (err) {
+    console.error(`[alert-fail] ${key}:`, err.message);
+  }
+  return false;
+}
+
+async function checkBotTokenHealth(label, bot, alertBot, state, cooldownMs, cooldownHours) {
+  if (!bot) return { ok: true, skipped: true };
+  try {
+    const res = await tgCall(bot.baseApi, "getMe", {});
+    if (res.ok) {
+      const key = `token:${label.toLowerCase()}`;
+      if (state.alertCooldowns && state.alertCooldowns[key]) {
+        delete state.alertCooldowns[key];
+      }
+      return { ok: true, username: res.data?.result?.username || "" };
+    }
+    const reason = humanizeTgError(res.status, res.data?.description);
+    console.error(`[health] Bot ${label} bermasalah: ${reason}`);
+    if (alertBot && alertBot.token !== bot.token) {
+      await sendAlert(
+        alertBot,
+        state,
+        `token:${label.toLowerCase()}`,
+        `Bot ${label}`,
+        `${reason}. Segera perbarui secret token di GitHub Actions.`,
+        cooldownMs,
+        cooldownHours,
+      );
+    }
+    return { ok: false, error: reason };
+  } catch (err) {
+    console.error(`[health] Bot ${label} gagal dicek:`, err.message);
+    return { ok: false, error: err.message };
+  }
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function decodeEntities(str) {
+  return String(str || "")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => {
+      try {
+        return String.fromCodePoint(parseInt(hex, 16));
+      } catch {
+        return _;
+      }
+    })
+    .replace(/&#(\d+);/g, (_, dec) => {
+      try {
+        return String.fromCodePoint(parseInt(dec, 10));
+      } catch {
+        return _;
+      }
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&quot;/gi, '"')
+    .replace(/&apos;/gi, "'")
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&");
+}
+
+function stripTags(html) {
+  return decodeEntities(
+    String(html || "")
+      .replace(/<script[\s\S]*?<\/script>/gi, " ")
+      .replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " "),
+  )
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function getAttr(tagHtml, name) {
+  const re = new RegExp(`\\b${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`, "i");
+  const m = String(tagHtml || "").match(re);
+  if (!m) return "";
+  return decodeEntities(m[1] ?? m[2] ?? m[3] ?? "").trim();
+}
+
+function toAbs(rawUrl, baseUrl) {
+  const u = String(rawUrl || "").trim();
+  if (!u || /^data:|^javascript:|^blob:|^#/i.test(u)) return "";
+  try {
+    return new URL(u, baseUrl).href;
+  } catch {
+    return "";
+  }
+}
+
+function shortHash(str) {
+  let h = 2166136261;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(36);
+}
+
+function isCloudflareChallenge(status, headers, html) {
+  const mitigated = String(headers?.get?.("cf-mitigated") || "").toLowerCase();
+  if (mitigated.includes("challenge")) return true;
+  if (status === 403 || status === 503 || status === 429) {
+    if (
+      /just a moment\.\.\.|checking your browser|cf-browser-verification|attention required!\s*\|\s*cloudflare|__cf_chl_/i.test(
+        html || "",
+      )
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Extracts balanced HTML blocks for a given opening regex (e.g. <article ...>).
+ */
+function extractBalancedBlocks(html, tagName, openFilter) {
+  const blocks = [];
+  const lower = html.toLowerCase();
+  const openToken = `<${tagName}`;
+  const closeToken = `</${tagName}>`;
+  let cursor = 0;
+
+  while (cursor < html.length) {
+    const start = lower.indexOf(openToken, cursor);
+    if (start === -1) break;
+    const afterName = html[start + openToken.length];
+    if (afterName && !/[\s>]/.test(afterName)) {
+      cursor = start + openToken.length;
+      continue;
+    }
+    const openEnd = html.indexOf(">", start);
+    if (openEnd === -1) break;
+    const openTag = html.slice(start, openEnd + 1);
+    if (openFilter && !openFilter(openTag)) {
+      cursor = openEnd + 1;
+      continue;
+    }
+
+    let depth = 1;
+    let scan = openEnd + 1;
+    let blockEnd = -1;
+    while (scan < html.length && depth > 0) {
+      const nextOpen = lower.indexOf(openToken, scan);
+      const nextClose = lower.indexOf(closeToken, scan);
+      if (nextClose === -1) break;
+      if (nextOpen !== -1 && nextOpen < nextClose) {
+        const ch = html[nextOpen + openToken.length];
+        if (!ch || /[\s>]/.test(ch)) {
+          depth++;
+        }
+        scan = nextOpen + openToken.length;
+      } else {
+        depth--;
+        if (depth === 0) {
+          blockEnd = nextClose + closeToken.length;
+          break;
+        }
+        scan = nextClose + closeToken.length;
+      }
+    }
+
+    if (blockEnd === -1) {
+      cursor = openEnd + 1;
+      continue;
+    }
+    blocks.push({ openTag, html: html.slice(start, blockEnd) });
+    cursor = blockEnd;
+  }
+  return blocks;
+}
+
+export function extractTagsFromHtml(html, baseUrl, restrictToMain = false) {
+  let scope = String(html || "");
+  if (restrictToMain) {
+    scope = scope
+      .replace(/<header[\s\S]*?<\/header>/gi, " ")
+      .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
+      .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
+      .replace(/<aside[\s\S]*?<\/aside>/gi, " ");
+  }
+
+  const seen = new Set();
+  const authorTags = [];
+  const otherTags = [];
+
+  // Prefer explicit tag containers first when parsing detail pages.
+  const chunks = [];
+  const tagContainerRe =
+    /<(?:div|ul|p|section|span)[^>]*class=["'][^"']*(?:post-tags|tag-list|\btags\b)[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|ul|p|section|span)>/gi;
+  let cm;
+  while ((cm = tagContainerRe.exec(scope)) !== null) {
+    chunks.push(cm[1]);
+  }
+  chunks.push(scope);
+
+  const anchorRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  for (const chunk of chunks) {
+    const isContainer = chunk !== scope;
+    anchorRe.lastIndex = 0;
+    let m;
+    while ((m = anchorRe.exec(chunk)) !== null) {
+      const attrs = m[1];
+      const hrefRaw = getAttr(attrs, "href");
+      const href = toAbs(hrefRaw, baseUrl);
+      const isTagHref =
+        /\/(?:tags?|idol|group|author|creator|user|u|category|genre|model|label)\//i.test(hrefRaw || href);
+      if (!isContainer && !isTagHref) continue;
+
+      const label = stripTags(m[2]);
+      if (!label || label.length < 2 || label.length > 36) continue;
+      if (/^\d+$/.test(label) || TAG_NOISE_RE.test(label)) continue;
+
+      const key = label.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+
+      const cls = `${getAttr(attrs, "class")} ${getAttr(attrs, "style")}`;
+      const isAuthor =
+        /\/(?:user|author|creator|profile|u|uploader|member|channel)\//i.test(href) ||
+        /\b(?:author|creator|owner|uploader|verified|gold|yellow|vip|highlight|is-author)\b/i.test(cls) ||
+        /#(?:f59e0b|fbbf24|eab308|facc15|ffd|ff0)|yellow|gold/i.test(cls);
+
+      const entry = { label, url: href, isAuthor };
+      if (isAuthor) authorTags.push(entry);
+      else otherTags.push(entry);
+    }
+  }
+  return [...authorTags, ...otherTags];
+}
+
+function mergeTags(baseTags, extraTags) {
+  const seen = new Set();
+  const authors = [];
+  const others = [];
+  for (const t of [...(baseTags || []), ...(extraTags || [])]) {
+    if (!t || !t.label) continue;
+    const label = String(t.label).trim();
+    const key = label.toLowerCase();
+    if (!label || seen.has(key)) continue;
+    seen.add(key);
+    const entry = { label, url: t.url || "", isAuthor: Boolean(t.isAuthor) };
+    if (entry.isAuthor) authors.push(entry);
+    else others.push(entry);
+  }
+  return [...authors, ...others];
+}
+
+export function enrichTitleFromTags(rawTitle, tags, id) {
+  const title = String(rawTitle || "").trim();
+  const list = Array.isArray(tags) ? tags : [];
+  const nonAuthor = list
+    .filter((t) => t && t.label && !t.isAuthor)
+    .map((t) => String(t.label).trim())
+    .filter(Boolean);
+  if (nonAuthor.length === 0) return title || String(id || "");
+
+  const lowerTitle = title.toLowerCase();
+  const isGeneric =
+    !title ||
+    title === String(id || "") ||
+    /^(?:nude|sex|hot|fake|solo|selfie|cute|video|photo|gallery|pic|pics|set|fucking|blowjob|titjob|boobs|tits|ass|pussy|shows?\s+(?:boobs|tits|ass|pussy)|no\s+title|untitled)$/i.test(
+      title,
+    ) ||
+    (title.length <= 12 && !title.includes("-") && !title.includes(" "));
+
+  if (!isGeneric) return title;
+
+  const primary = nonAuthor.filter(
+    (lbl) =>
+      lbl.toLowerCase() !== lowerTitle &&
+      !/^(?:singer|actor|actress|model|idol|kpop|japanese|korean|group|female|male)$/i.test(lbl),
+  );
+  const chosen = (primary.length > 0 ? primary : nonAuthor).slice(0, 4);
+  if (chosen.length === 0) return title;
+  const prefix = chosen.join(", ");
+  return title && title !== String(id || "") ? `${prefix} - ${title}` : prefix;
+}
+
+export function detectPostStatus(html, httpStatus = 200) {
+  const cleaned = String(html || "")
+    .replace(/<script[\s\S]*?<\/script>/gi, " ")
+    .replace(/<style[\s\S]*?<\/style>/gi, " ")
+    .replace(/<header[\s\S]*?<\/header>/gi, " ")
+    .replace(/<nav[\s\S]*?<\/nav>/gi, " ")
+    .replace(/<footer[\s\S]*?<\/footer>/gi, " ")
+    .replace(/<aside[\s\S]*?<\/aside>/gi, " ");
+  if (httpStatus === 401 || httpStatus === 403 || httpStatus === 410) {
+    return { status: "unpublic", reason: `HTTP ${httpStatus}` };
+  }
+  const text = stripTags(cleaned);
+  if (UNPUBLIC_RE.test(text) || /class=["'][^"']*\b(?:unpublic|unpublished|is-private|post-private|private-post)\b/i.test(cleaned)) {
+    return { status: "unpublic", reason: "Konten privat / tidak dipublikasikan" };
+  }
+  if (LOCKED_RE.test(cleaned) || LOCKED_RE.test(text)) {
+    return { status: "locked", reason: "Konten eksklusif / terkunci" };
+  }
+  return { status: "public", reason: "" };
+}
+
+function pickImgUrlFromHtml(html, baseUrl) {
+  const imgRe = /<img\b[^>]*>/gi;
+  let m;
+  while ((m = imgRe.exec(html)) !== null) {
+    const tag = m[0];
+    const candidates = [
+      getAttr(tag, "data-src"),
+      getAttr(tag, "data-original"),
+      getAttr(tag, "data-lazy-src"),
+      getAttr(tag, "data-thumb"),
+      getAttr(tag, "data-full-url"),
+      getAttr(tag, "src"),
+    ];
+    for (const c of candidates) {
+      const abs = toAbs(c, baseUrl);
+      if (abs && !/blank\.|placeholder|spinner|loading\.gif/i.test(abs)) return abs;
+    }
+  }
+  const posterMatch = html.match(/<video\b[^>]*\bposter\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+  if (posterMatch) {
+    return toAbs(posterMatch[1] || posterMatch[2], baseUrl);
+  }
+  return "";
+}
+
+function extractMetaContent(html, propOrName) {
+  const re = new RegExp(
+    `<meta\\b[^>]*(?:property|name)=["']${propOrName}["'][^>]*content=["']([^"']*)["'][^>]*>`,
+    "i",
+  );
+  const m = String(html || "").match(re);
+  if (m) return decodeEntities(m[1]).trim();
+  const reRev = new RegExp(
+    `<meta\\b[^>]*content=["']([^"']*)["'][^>]*(?:property|name)=["']${propOrName}["'][^>]*>`,
+    "i",
+  );
+  const mr = String(html || "").match(reRev);
+  return mr ? decodeEntities(mr[1]).trim() : "";
+}
+
+export function parseListingHtml(html, pageUrl) {
+  const host = new URL(pageUrl).hostname.replace(/^www\./i, "");
+  let blocks = extractBalancedBlocks(html, "article", (openTag) =>
+    /\bpost\b|data-id=/i.test(openTag),
+  );
+  if (blocks.length === 0) {
+    blocks = extractBalancedBlocks(html, "article");
+  }
+  if (blocks.length === 0) {
+    blocks = extractBalancedBlocks(html, "div", (openTag) =>
+      /class=["'][^"']*\b(?:post|post-item|gallery-item|video-item)\b[^"']*["']/i.test(openTag) &&
+      /data-id=|class=["'][^"']*\b(?:post-item|gallery-item|video-item)\b/i.test(openTag),
+    );
+  }
+
+  const seen = new Set();
+  const posts = [];
+
+  for (const block of blocks) {
+    const { openTag, html: card } = block;
+    // Prefer .post-details-left anchor, else /post/|/video/|/gallery/ anchor.
+    let rawHref = "";
+    let title = "";
+
+    const leftMatch = card.match(
+      /class=["'][^"']*post-details-left[^"']*["'][^>]*>[\s\S]*?<a\b([^>]*)>([\s\S]*?)<\/a>/i,
+    );
+    if (leftMatch) {
+      rawHref = getAttr(leftMatch[1], "href");
+      title = stripTags(leftMatch[2]);
+    }
+    if (!rawHref) {
+      const linkRe = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+      let lm;
+      while ((lm = linkRe.exec(card)) !== null) {
+        const href = getAttr(lm[1], "href");
+        if (/\/(?:post|posts|video|videos|gallery|galleries|photo|p)\//i.test(href)) {
+          rawHref = href;
+          if (!title) title = stripTags(lm[2]) || getAttr(lm[1], "title");
+          break;
+        }
+      }
+    }
+    if (!rawHref) {
+      const firstAnchor = card.match(/<a\b([^>]*)>([\s\S]*?)<\/a>/i);
+      if (firstAnchor) {
+        rawHref = getAttr(firstAnchor[1], "href");
+        if (!title) title = stripTags(firstAnchor[2]) || getAttr(firstAnchor[1], "title");
+      }
+    }
+
+    const detailUrl = toAbs(rawHref, pageUrl);
+    const thumb = pickImgUrlFromHtml(card, pageUrl);
+
+    let id = getAttr(openTag, "data-id");
+    if (!id) {
+      const idAttr = getAttr(openTag, "id").match(/(\d{2,})/);
+      if (idAttr) id = idAttr[1];
+    }
+    if (!id) {
+      const hrefId = rawHref.match(/\/(?:post|p|video|gallery)\/(\d+)/i) || rawHref.match(/(\d{2,})/);
+      if (hrefId) id = hrefId[1];
+    }
+    if (!id && thumb) {
+      const thumbId = thumb.match(/\/(\d{3,})[-_.]/);
+      if (thumbId) id = thumbId[1];
+    }
+    if (!id && detailUrl) {
+      id = `${host.split(".")[0]}-${shortHash(detailUrl)}`;
+    }
+    if (!id || seen.has(id) || (!thumb && !detailUrl)) continue;
+    seen.add(id);
+
+    const isVideo = /\b(?:icon-video|video-icon|fa-video|fa-play|video-badge)\b|data-type=["']video["']/i.test(card);
+    const isPicture =
+      /\b(?:icon-picture|icon-image|icon-photo|icon-gallery|fa-image|fa-photo|fa-camera)\b|data-type=["'](?:gallery|photo|image)["']/i.test(
+        card,
+      );
+
+    let mediaCount;
+    const countMatch = card.match(/class=["'][^"']*post-details-set[^"']*["'][^>]*>([\s\S]*?)<\/[a-z]+>/i);
+    if (countMatch) {
+      const digits = stripTags(countMatch[1]).replace(/\D+/g, "");
+      if (digits) mediaCount = Number(digits);
+    }
+
+    let mediaKind = "video";
+    if (isPicture || (!isVideo && mediaCount && mediaCount > 1)) {
+      mediaKind = "gallery";
+    } else if (!isVideo && /gallery|album|photo|pic|set/i.test(rawHref)) {
+      mediaKind = "gallery";
+    }
+
+    if (!title) {
+      const altMatch = card.match(/<img\b[^>]*\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
+      if (altMatch) title = decodeEntities(altMatch[1] || altMatch[2]).trim();
+    }
+    if (!title) title = id;
+
+    const tags = extractTagsFromHtml(card, pageUrl, false);
+    const { status, reason } = detectPostStatus(card, 200);
+    const finalDetailUrl = detailUrl || toAbs(`/post/${id}/`, pageUrl);
+
+    posts.push({
+      id: String(id),
+      host,
+      title: enrichTitleFromTags(title, tags, id),
+      media_kind: mediaKind,
+      media_count: mediaKind === "gallery" ? mediaCount : 1,
+      thumbnail_url: thumb,
+      detail_url: finalDetailUrl,
+      tags,
+      status,
+      status_reason: reason,
+    });
+  }
+
+  return posts;
+}
+
+export function enrichPostFromDetail(post, detailHtml, detailUrl, httpStatus = 200) {
+  const updated = { ...post };
+  const detailTags = extractTagsFromHtml(detailHtml, detailUrl, true);
+  if (detailTags.length > 0) {
+    updated.tags = mergeTags(post.tags, detailTags);
+  }
+  const ogTitle = extractMetaContent(detailHtml, "og:title");
+  if (ogTitle && (updated.title === updated.id || updated.title.length < 4)) {
+    updated.title = ogTitle.replace(/\s*[-|•]\s*(?:idolfap|idolfake).*$/i, "").trim() || updated.title;
+  }
+  updated.title = enrichTitleFromTags(updated.title, updated.tags, updated.id);
+
+  if (!updated.thumbnail_url) {
+    const ogImg = toAbs(extractMetaContent(detailHtml, "og:image"), detailUrl);
+    if (ogImg) updated.thumbnail_url = ogImg;
+  }
+
+  const detailStatus = detectPostStatus(detailHtml, httpStatus);
+  // Status order of strictness: unpublic > locked > public (don't downgrade card badge).
+  const rank = { public: 0, locked: 1, unpublic: 2 };
+  if (rank[detailStatus.status] >= rank[updated.status || "public"]) {
+    updated.status = detailStatus.status;
+    updated.status_reason = detailStatus.reason || updated.status_reason;
+  }
+
+  if (/<video\b/i.test(detailHtml) && updated.media_kind !== "gallery") {
+    updated.media_kind = "video";
+  }
+  return updated;
+}
+
+export function matchWatchlist(post, watchlist) {
+  const terms = (Array.isArray(watchlist) ? watchlist : [])
+    .map((s) => String(s || "").trim().toLowerCase())
+    .filter(Boolean);
+  if (terms.length === 0) return [];
+
+  const haystack = [
+    post.title || "",
+    ...(Array.isArray(post.tags) ? post.tags.map((t) => (typeof t === "string" ? t : t?.label || "")) : []),
+  ]
+    .join(" \n ")
+    .toLowerCase();
+
+  return terms.filter((term) => haystack.includes(term));
+}
+
+export function shouldNotifyPost(post, prefs) {
+  const allowedStatuses = Array.isArray(prefs.statuses) && prefs.statuses.length > 0
+    ? prefs.statuses
+    : ["public", "locked", "unpublic"];
+  if (!allowedStatuses.includes(post.status || "public")) {
+    return { notify: false, matchedTags: [] };
+  }
+
+  const matchedTags = matchWatchlist(post, prefs.watchlist);
+  const mode = String(prefs.mode || "all").toLowerCase();
+  if (mode === "filter" || mode === "tags" || mode === "watchlist") {
+    return { notify: matchedTags.length > 0, matchedTags };
+  }
+  return { notify: true, matchedTags };
+}
+
+export function buildPostMessage(post, matchedTags = []) {
+  const meta = STATUS_META[post.status] || STATUS_META.public;
+  const kind =
+    post.media_kind === "gallery"
+      ? `GALERI${post.media_count && post.media_count > 1 ? ` (${post.media_count} foto)` : ""}`
+      : "VIDEO";
+
+  const lines = [
+    `<b>${escapeHtml(post.title || post.id)}</b>`,
+    `${meta.emoji} ${escapeHtml(meta.label)} · ${escapeHtml(kind)} · ${escapeHtml(post.host)}`,
+    `ID: <code>${escapeHtml(post.id)}</code>`,
+  ];
+
+  if (Array.isArray(matchedTags) && matchedTags.length > 0) {
+    lines.push(`⭐ Match: <b>${escapeHtml(matchedTags.join(", "))}</b>`);
+  }
+
+  if (Array.isArray(post.tags) && post.tags.length > 0) {
+    const tagText = post.tags
+      .slice(0, 14)
+      .map((t) => escapeHtml(typeof t === "string" ? t : t?.label || ""))
+      .filter(Boolean)
+      .join(", ");
+    if (tagText) lines.push(`Tags: ${tagText}`);
+  }
+
+  if (post.status_reason && post.status !== "public") {
+    lines.push(`<i>${escapeHtml(post.status_reason)}</i>`);
+  }
+
+  if (post.detail_url) {
+    lines.push(`🔗 <a href="${escapeHtml(post.detail_url)}">Buka postingan</a>`);
+  }
+  return lines.join("\n");
+}
+
+async function fetchPage(url, { cookie = "", referer = "" } = {}) {
+  const headers = {
+    "User-Agent": DEFAULT_UA,
+    Accept: "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Accept-Language": "en-US,en;q=0.9,id;q=0.8",
+    "Cache-Control": "no-cache",
+    Pragma: "no-cache",
+  };
+  if (cookie) headers.Cookie = cookie;
+  if (referer) headers.Referer = referer;
+
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), 20000);
+  try {
+    const res = await fetch(url, {
+      method: "GET",
+      headers,
+      redirect: "follow",
+      signal: ctrl.signal,
+    });
+    const html = await res.text();
+    const blocked = isCloudflareChallenge(res.status, res.headers, html);
+    return { ok: res.ok && !blocked, status: res.status, blocked, html, finalUrl: res.url || url };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function tgCall(baseApi, method, body) {
+  const res = await fetch(`${baseApi}/${method}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  return { ok: res.ok && data.ok !== false, status: res.status, data };
+}
+
+async function tgSendForm(baseApi, method, formData) {
+  const res = await fetch(`${baseApi}/${method}`, { method: "POST", body: formData });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  return { ok: res.ok && data.ok !== false, status: res.status, data };
+}
+
+async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie = "") {
+  const text = buildPostMessage(post, matchedTags);
+  const caption = text.slice(0, 1024);
+  const thumb = post.thumbnail_url || "";
+
+  if (/^https?:\/\//i.test(thumb)) {
+    const direct = await tgCall(baseApi, "sendPhoto", {
+      chat_id: chatId,
+      photo: thumb,
+      caption,
+      parse_mode: "HTML",
+    });
+    if (direct.ok) return { ok: true, mode: "photo_url" };
+
+    // Fallback: download image with Referer + Cookie and upload binary.
+    try {
+      const imgRes = await fetch(thumb, {
+        headers: {
+          "User-Agent": DEFAULT_UA,
+          Referer: post.detail_url || `https://${post.host}/`,
+          ...(cookie ? { Cookie: cookie } : {}),
+        },
+      });
+      if (imgRes.ok) {
+        const buf = await imgRes.arrayBuffer();
+        if (buf.byteLength > 0 && buf.byteLength < 9 * 1024 * 1024) {
+          const ct = imgRes.headers.get("content-type") || "image/jpeg";
+          const ext = ct.includes("png") ? "png" : ct.includes("webp") ? "webp" : "jpg";
+          const fd = new FormData();
+          fd.append("chat_id", chatId);
+          fd.append("caption", caption);
+          fd.append("parse_mode", "HTML");
+          fd.append("photo", new Blob([buf], { type: ct }), `${post.id}.${ext}`);
+          const up = await tgSendForm(baseApi, "sendPhoto", fd);
+          if (up.ok) return { ok: true, mode: "photo_upload" };
+        }
+      }
+    } catch {
+      // fall through to text message
+    }
+  }
+
+  const msg = await tgCall(baseApi, "sendMessage", {
+    chat_id: chatId,
+    text,
+    parse_mode: "HTML",
+    disable_web_page_preview: false,
+  });
+  if (!msg.ok) {
+    throw new Error(`Telegram sendMessage gagal (${msg.status}): ${msg.data?.description || "unknown"}`);
+  }
+  return { ok: true, mode: "message" };
+}
+
+function formatStatusReply(config, state, bots = {}) {
+  const mode = state.mode || config.mode || "all";
+  const wl = Array.isArray(state.watchlist) ? state.watchlist : [];
+  const lines = [
+    "<b>📡 Status Scroll Fap Radar</b>",
+    `Mode: <b>${mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan"}</b>`,
+    `Watchlist (${wl.length}): ${wl.length ? escapeHtml(wl.join(", ")) : "<i>kosong</i>"}`,
+    `Alert bot: ${bots.alertDedicated ? "✅ Scroll Fap Alert (terpisah)" : "↩️ gabung ke bot ini"}`,
+    `Terakhir jalan: ${state.lastRunAt ? escapeHtml(state.lastRunAt) : "-"}`,
+    "",
+  ];
+  for (const site of config.sites) {
+    const s = state.sites?.[site.host] || {};
+    const icon = s.lastError ? "⚠️" : s.initialized ? "✅" : "⏳";
+    lines.push(
+      `${icon} <b>${escapeHtml(site.host)}</b> — seen: ${Array.isArray(s.seenIds) ? s.seenIds.length : 0}${
+        s.lastTopId ? ` · top: <code>${escapeHtml(s.lastTopId)}</code>` : ""
+      }${s.lastError ? `\n   <i>${escapeHtml(s.lastError)}</i>` : ""}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+async function processTelegramCommands(radarBot, alertBot, config, state, cooldownMs, cooldownHours, bots = {}) {
+  if (!radarBot || config.enableTelegramCommands === false || process.env.TG_COMMANDS === "false") return;
+  const baseApi = radarBot.baseApi;
+  const chatId = radarBot.chatId;
+  const offset = Number(state.tgUpdateOffset || 0);
+  const res = await tgCall(baseApi, "getUpdates", {
+    offset: offset > 0 ? offset : undefined,
+    timeout: 0,
+    allowed_updates: ["message", "channel_post"],
+  });
+  if (!res.ok || !Array.isArray(res.data?.result)) {
+    const errText = humanizeTgError(res.status, res.data?.description);
+    console.warn("[warn] getUpdates gagal:", errText);
+    if (alertBot && alertBot.token !== radarBot.token && (isTokenAuthError(res.status, res.data?.description) || res.status === 409)) {
+      await sendAlert(alertBot, state, "radar:getupdates", "Scroll Fap Radar (getUpdates)", errText, cooldownMs, cooldownHours);
+    }
+    return;
+  }
+
+  let maxUpdateId = offset - 1;
+  const targetChat = String(chatId);
+
+  for (const upd of res.data.result) {
+    if (typeof upd.update_id === "number" && upd.update_id > maxUpdateId) {
+      maxUpdateId = upd.update_id;
+    }
+    const msg = upd.message || upd.channel_post;
+    if (!msg || !msg.text) continue;
+    if (String(msg.chat?.id ?? "") !== targetChat) continue;
+
+    const raw = msg.text.trim();
+    const m = raw.match(/^\/([a-z]+)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
+    if (!m) continue;
+    const cmd = m[1].toLowerCase();
+    const arg = (m[2] || "").trim();
+
+    let reply = "";
+    if (cmd === "watch" || cmd === "addtag") {
+      const additions = arg
+        .split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter((s) => s.length >= 2);
+      if (additions.length === 0) {
+        reply = "Contoh: <code>/watch chaewon, minju</code>";
+      } else {
+        const set = new Set((state.watchlist || []).map((s) => String(s).toLowerCase()));
+        for (const a of additions) set.add(a);
+        state.watchlist = [...set];
+        reply = `✅ Watchlist diperbarui (${state.watchlist.length}):\n${escapeHtml(state.watchlist.join(", "))}\n\nMode saat ini: <b>${
+          state.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan"
+        }</b>\nKetik <code>/mode filter</code> jika hanya ingin notif dari watchlist.`;
+      }
+    } else if (cmd === "unwatch" || cmd === "deltag") {
+      const removals = new Set(
+        arg
+          .split(",")
+          .map((s) => s.trim().toLowerCase())
+          .filter(Boolean),
+      );
+      if (removals.size === 0) {
+        reply = "Contoh: <code>/unwatch chaewon</code>";
+      } else {
+        state.watchlist = (state.watchlist || []).filter((s) => !removals.has(String(s).toLowerCase()));
+        reply = `🗑 Watchlist sekarang (${state.watchlist.length}): ${
+          state.watchlist.length ? escapeHtml(state.watchlist.join(", ")) : "<i>kosong</i>"
+        }`;
+      }
+    } else if (cmd === "tags" || cmd === "watchlist") {
+      const wl = state.watchlist || [];
+      reply = `Mode: <b>${state.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan"}</b>\nWatchlist (${wl.length}): ${
+        wl.length ? escapeHtml(wl.join(", ")) : "<i>kosong</i>"
+      }`;
+    } else if (cmd === "mode") {
+      if (/^(?:filter|tag|tags|watchlist)$/i.test(arg)) {
+        state.mode = "filter";
+        reply = "🎯 Mode diubah ke <b>Filter Tag/Idol</b> (hanya notif postingan yang cocok watchlist).";
+      } else if (/^(?:all|semua)$/i.test(arg)) {
+        state.mode = "all";
+        reply = "📢 Mode diubah ke <b>Semua Postingan</b> (unlock, lock, unpublik).";
+      } else {
+        reply = "Gunakan: <code>/mode all</code> atau <code>/mode filter</code>";
+      }
+    } else if (cmd === "status") {
+      reply = formatStatusReply(config, state, bots);
+    } else if (cmd === "help" || cmd === "start") {
+      reply = [
+        "<b>📖 Perintah Scroll Fap Radar</b>",
+        "<code>/watch nama1, nama2</code> — tambah tag/idol",
+        "<code>/unwatch nama</code> — hapus tag/idol",
+        "<code>/tags</code> — lihat daftar filter & mode",
+        "<code>/mode all</code> — notif semua postingan",
+        "<code>/mode filter</code> — hanya notif yg cocok tag/idol",
+        "<code>/status</code> — cek status site & terakhir jalan",
+      ].join("\n");
+    }
+
+    if (reply) {
+      await tgCall(baseApi, "sendMessage", {
+        chat_id: chatId,
+        text: reply,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
+    }
+  }
+
+  if (maxUpdateId >= offset) {
+    state.tgUpdateOffset = maxUpdateId + 1;
+  }
+}
+
+async function run() {
+  const args = parseArgs(process.argv.slice(2));
+  const config = readJson(args.config, null);
+  if (!config || !Array.isArray(config.sites) || config.sites.length === 0) {
+    throw new Error(`Config tidak valid: ${args.config}`);
+  }
+
+  const state = readJson(args.state, {
+    version: 1,
+    mode: config.mode || "all",
+    watchlist: Array.isArray(config.watchlist) ? config.watchlist : [],
+    tgUpdateOffset: 0,
+    lastRunAt: null,
+    sites: {},
+  });
+  if (!state.sites || typeof state.sites !== "object") state.sites = {};
+  if (!state.alertCooldowns || typeof state.alertCooldowns !== "object") state.alertCooldowns = {};
+  if (!Array.isArray(state.watchlist)) state.watchlist = Array.isArray(config.watchlist) ? [...config.watchlist] : [];
+  if (!state.mode) state.mode = config.mode || "all";
+
+  // 3 bot roles:
+  // - Scroll Fap (TG_BOT_TOKEN / TG_CHAT_ID): liked & saved posts (optional health check here)
+  // - Scroll Fap Radar (TG_RADAR_BOT_TOKEN / TG_RADAR_CHAT_ID, fallback to TG_BOT_TOKEN / TG_CHAT_ID): new posts + commands
+  // - Scroll Fap Alert (TG_ALERT_BOT_TOKEN / TG_ALERT_CHAT_ID, fallback to Radar): technical errors, Cloudflare, token health
+  const mainBot = buildTelegramApi(process.env.TG_BOT_TOKEN, process.env.TG_CHAT_ID);
+  const radarBot =
+    buildTelegramApi(process.env.TG_RADAR_BOT_TOKEN, process.env.TG_RADAR_CHAT_ID) || mainBot;
+  const rawAlertBot = buildTelegramApi(process.env.TG_ALERT_BOT_TOKEN, process.env.TG_ALERT_CHAT_ID);
+  const alertBot = rawAlertBot || radarBot;
+  const alertDedicated = Boolean(rawAlertBot && radarBot && rawAlertBot.token !== radarBot.token);
+  const canSendTg = !args.dryRun && Boolean(radarBot || alertBot);
+
+  if (!args.dryRun && !radarBot) {
+    throw new Error("TG_RADAR_BOT_TOKEN/TG_RADAR_CHAT_ID (atau fallback TG_BOT_TOKEN/TG_CHAT_ID) wajib diset.");
+  }
+
+  const prefs = {
+    mode: state.mode,
+    watchlist: state.watchlist,
+    statuses: config.statuses || ["public", "locked", "unpublic"],
+  };
+  const maxSeen = Number(config.maxSeenIds || 400);
+  const maxNotify = Number(config.maxNotifyPerRun || 15);
+  const cooldownHours = Number(config.errorAlertCooldownHours || 6);
+  const cooldownMs = cooldownHours * 3600 * 1000;
+  const nowIso = new Date().toISOString();
+  const baselineInitHosts = [];
+
+  if (canSendTg) {
+    if (alertDedicated && !state.alertInitialized) {
+      const okMsg = await tgCall(alertBot.baseApi, "sendMessage", {
+        chat_id: alertBot.chatId,
+        text: [
+          "✅ <b>Scroll Fap Alert aktif!</b>",
+          "Channel ini khusus menerima notif teknis: error server, Cloudflare challenge, perubahan HTML, dan kesehatan token bot.",
+        ].join("\n"),
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
+      if (okMsg.ok) state.alertInitialized = true;
+    }
+
+    // Check health of Radar & main Scroll Fap tokens via Alert bot.
+    if (alertDedicated) {
+      await checkBotTokenHealth("Scroll Fap Radar", radarBot, alertBot, state, cooldownMs, cooldownHours);
+    }
+    if (mainBot && (!radarBot || mainBot.token !== radarBot.token) && (!alertBot || mainBot.token !== alertBot.token)) {
+      await checkBotTokenHealth("Scroll Fap", mainBot, alertBot, state, cooldownMs, cooldownHours);
+    }
+
+    await processTelegramCommands(radarBot, alertBot, config, state, cooldownMs, cooldownHours, { alertDedicated });
+  }
+
+  for (const site of config.sites) {
+    const host = site.host.toLowerCase();
+    const cookie = site.cookieEnv ? String(process.env[site.cookieEnv] || "").trim() : "";
+    if (!state.sites[host]) {
+      state.sites[host] = { initialized: false, seenIds: [], lastTopId: "", lastError: "", lastErrorAlertAt: 0 };
+    }
+    const siteState = state.sites[host];
+
+    let allPosts = [];
+    let siteError = "";
+    const fixturePath = args.fixtures[host];
+
+    if (fixturePath) {
+      const html = fs.readFileSync(fixturePath, "utf8");
+      allPosts = parseListingHtml(html, site.urls[0] || `https://${host}/`);
+      console.log(`[fixture] ${host}: ${allPosts.length} post ditemukan`);
+    } else {
+      for (const url of site.urls || [`https://${host}/`]) {
+        try {
+          const res = await fetchPage(url, { cookie });
+          if (res.blocked) {
+            siteError = `Kena Cloudflare challenge (HTTP ${res.status}) di ${url}`;
+            console.error(`[blocked] ${siteError}`);
+            continue;
+          }
+          if (!res.ok) {
+            siteError = `HTTP ${res.status} saat fetch ${url}`;
+            console.error(`[error] ${siteError}`);
+            continue;
+          }
+          const parsed = parseListingHtml(res.html, res.finalUrl);
+          console.log(`[fetch] ${url}: HTTP ${res.status}, ${parsed.length} post terdeteksi`);
+          if (parsed.length === 0) {
+            siteError = `0 post terdeteksi di ${url} (struktur HTML mungkin berubah atau butuh cookie)`;
+            console.warn(`[warn] ${siteError}`);
+          }
+          allPosts.push(...parsed);
+        } catch (err) {
+          siteError = `Fetch gagal (${url}): ${err.message}`;
+          console.error(`[error] ${siteError}`);
+        }
+      }
+    }
+
+    // Deduplicate listing results while keeping newest-first order.
+    const uniquePosts = [];
+    const batchSeen = new Set();
+    for (const p of allPosts) {
+      if (batchSeen.has(p.id)) continue;
+      batchSeen.add(p.id);
+      uniquePosts.push(p);
+    }
+
+    if (uniquePosts.length === 0) {
+      siteState.lastError = siteError || "Tidak ada postingan ditemukan";
+      if (canSendTg && alertBot) {
+        await sendAlert(
+          alertBot,
+          state,
+          `site:${host}`,
+          host,
+          siteState.lastError,
+          cooldownMs,
+          cooldownHours,
+        );
+      }
+      continue;
+    }
+
+    siteState.lastError = "";
+    if (state.alertCooldowns && state.alertCooldowns[`site:${host}`]) {
+      delete state.alertCooldowns[`site:${host}`];
+    }
+    siteState.lastTopId = uniquePosts[0].id;
+    const seenSet = new Set(siteState.seenIds || []);
+
+    if (!siteState.initialized) {
+      siteState.initialized = true;
+      siteState.seenIds = uniquePosts.map((p) => p.id).slice(0, maxSeen);
+      baselineInitHosts.push(host);
+      console.log(`[init] ${host}: baseline disimpan (${siteState.seenIds.length} post)`);
+
+      if (args.sendLatest && uniquePosts[0]) {
+        let sample = uniquePosts[0];
+        if (!fixturePath && sample.detail_url) {
+          try {
+            const dRes = await fetchPage(sample.detail_url, { cookie, referer: `https://${host}/` });
+            if (dRes.ok) sample = enrichPostFromDetail(sample, dRes.html, dRes.finalUrl, dRes.status);
+          } catch {
+            // keep listing info
+          }
+        }
+        if (canSendTg && radarBot) {
+          const matchedTags = matchWatchlist(sample, prefs.watchlist);
+          await sendPostNotification(radarBot.baseApi, radarBot.chatId, sample, matchedTags, cookie);
+          console.log(`[test-sent] ${host}: #${sample.id}`);
+        } else {
+          console.log(`[dry-run latest] ${host}:\n${buildPostMessage(sample)}\n`);
+        }
+      }
+      continue;
+    }
+
+    const newPosts = uniquePosts.filter((p) => !seenSet.has(p.id));
+    console.log(`[diff] ${host}: ${newPosts.length} postingan baru`);
+
+    // Send oldest -> newest so Telegram timeline reads naturally.
+    const toProcess = newPosts.slice(0, maxNotify).reverse();
+    let sentCount = 0;
+
+    for (let post of toProcess) {
+      if (!fixturePath && post.detail_url) {
+        try {
+          const dRes = await fetchPage(post.detail_url, { cookie, referer: `https://${host}/` });
+          if (dRes.ok || dRes.status === 401 || dRes.status === 403) {
+            post = enrichPostFromDetail(post, dRes.html, dRes.finalUrl, dRes.status);
+          }
+        } catch (err) {
+          console.warn(`[warn] detail fetch ${post.detail_url} gagal:`, err.message);
+        }
+      }
+
+      const { notify, matchedTags } = shouldNotifyPost(post, prefs);
+      if (!notify) {
+        console.log(`[skip] ${host} #${post.id} (${post.status}) tidak cocok filter`);
+        continue;
+      }
+
+      if (canSendTg && radarBot) {
+        try {
+          const res = await sendPostNotification(radarBot.baseApi, radarBot.chatId, post, matchedTags, cookie);
+          sentCount++;
+          console.log(`[sent:${res.mode}] ${host} #${post.id} [${post.status}] ${post.title}`);
+        } catch (err) {
+          console.error(`[tg-error] ${host} #${post.id}:`, err.message);
+          if (alertBot && alertBot.token !== radarBot.token) {
+            await sendAlert(
+              alertBot,
+              state,
+              `radar:send:${host}`,
+              "Scroll Fap Radar (Gagal Kirim)",
+              `${host} #${post.id}: ${err.message}`,
+              cooldownMs,
+              cooldownHours,
+            );
+          }
+        }
+      } else {
+        sentCount++;
+        console.log(`[dry-run send] ${host} #${post.id} [${post.status}]\n${buildPostMessage(post, matchedTags)}\n`);
+      }
+    }
+
+    // Mark all fetched IDs as seen (newest first).
+    const nextSeen = [...uniquePosts.map((p) => p.id), ...(siteState.seenIds || [])];
+    const dedupSeen = [];
+    const seenOut = new Set();
+    for (const id of nextSeen) {
+      if (seenOut.has(id)) continue;
+      seenOut.add(id);
+      dedupSeen.push(id);
+      if (dedupSeen.length >= maxSeen) break;
+    }
+    siteState.seenIds = dedupSeen;
+    console.log(`[done] ${host}: ${sentCount} notif dikirim, seen=${dedupSeen.length}`);
+  }
+
+  if (canSendTg && radarBot && baselineInitHosts.length > 0) {
+    await tgCall(radarBot.baseApi, "sendMessage", {
+      chat_id: radarBot.chatId,
+      text: [
+        `📡 <b>Scroll Fap Radar aktif!</b>`,
+        `Site baseline: <b>${escapeHtml(baselineInitHosts.join(", "))}</b>`,
+        `Interval cek: ~10 menit (24/7 via GitHub Actions)`,
+        `Mode: <b>${state.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan (unlock/lock/unpublik)"}</b>`,
+        "",
+        `Kirim <code>/help</code> untuk atur filter tag/idol langsung dari Telegram.`,
+      ].join("\n"),
+      parse_mode: "HTML",
+    });
+  }
+
+  state.lastRunAt = nowIso;
+  if (!args.dryRun || args.writeState) {
+    writeJson(args.state, state);
+  }
+}
+
+export { buildTelegramApi, checkBotTokenHealth, humanizeTgError, sendAlert };
+
+const isMain =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  run().catch(async (err) => {
+    console.error("[fatal]", err);
+    const alertBot =
+      buildTelegramApi(process.env.TG_ALERT_BOT_TOKEN, process.env.TG_ALERT_CHAT_ID) ||
+      buildTelegramApi(process.env.TG_RADAR_BOT_TOKEN, process.env.TG_RADAR_CHAT_ID);
+    if (alertBot) {
+      await tgCall(alertBot.baseApi, "sendMessage", {
+        chat_id: alertBot.chatId,
+        text: `🚨 <b>Scroll Fap Alert — Fatal Error</b>\n<code>${escapeHtml(err?.message || String(err))}</code>`,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      }).catch(() => {});
+    }
+    process.exit(1);
+  });
+}
