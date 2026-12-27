@@ -265,8 +265,68 @@ async function sendArchivePost(baseApi, chatId, post, matchedTags, cookie) {
     : undefined;
   const referer = post.detail_url || `https://${post.host}/`;
   const videoUrl = String(post.video_url || "").trim();
+  const nonHlsVideos = (
+    Array.isArray(post.video_urls) && post.video_urls.length > 0
+      ? post.video_urls
+      : videoUrl
+        ? [videoUrl]
+        : []
+  ).filter((u) => /^https?:\/\//i.test(u) && !/\.m3u8(?:[?#]|$)/i.test(u));
   const imageUrls = Array.isArray(post.image_urls) ? post.image_urls.filter((u) => /^https?:\/\//i.test(u)) : [];
   let extraNote = "";
+
+  // 0. Multi-video or mixed (photo + video) -> 1 single Telegram album!
+  const combinedEntries = [
+    ...nonHlsVideos.map((url) => ({ kind: "video", url })),
+    ...imageUrls.map((url) => ({ kind: "photo", url })),
+  ];
+  if (combinedEntries.length >= 2 && (nonHlsVideos.length >= 2 || (nonHlsVideos.length >= 1 && imageUrls.length >= 1))) {
+    const albumCaption = buildCaptionSafe(post, matchedTags, { includeLink: true, extraNote });
+    let sentTotal = 0;
+    for (let i = 0; i < combinedEntries.length; i += 10) {
+      const chunk = combinedEntries.slice(i, i + 10);
+      const fd = new FormData();
+      const mediaItems = [];
+      for (let idx = 0; idx < chunk.length; idx++) {
+        const entry = chunk[idx];
+        const field = `media${idx}`;
+        const withCaption = i === 0 && mediaItems.length === 0 ? { caption: albumCaption, parse_mode: "HTML" } : {};
+        if (entry.kind === "video") {
+          const dl = await downloadBuffer(entry.url, referer, cookie, 49 * 1024 * 1024).catch(() => ({ ok: false }));
+          if (!dl.ok) continue;
+          const origExt = (dl.contentType || "").includes("webm") || /\.webm(?:[?#]|$)/i.test(entry.url) ? "webm" : "mp4";
+          const prep = ensureVideoAsRealVideo(dl.buf, origExt);
+          fd.append(field, new Blob([prep.buf], { type: prep.contentType }), `${post.id}_${i + idx}.${prep.ext}`);
+          mediaItems.push({
+            type: "video",
+            media: `attach://${field}`,
+            supports_streaming: true,
+            ...(prep.meta?.duration ? { duration: prep.meta.duration } : {}),
+            ...(prep.meta?.width ? { width: prep.meta.width } : {}),
+            ...(prep.meta?.height ? { height: prep.meta.height } : {}),
+            ...withCaption,
+          });
+        } else {
+          const dl = await downloadBuffer(entry.url, referer, cookie, 9 * 1024 * 1024).catch(() => ({ ok: false }));
+          if (!dl.ok) continue;
+          const ct = dl.contentType || "image/jpeg";
+          const ext = ct.includes("png") ? "png" : ct.includes("webp") ? "webp" : "jpg";
+          fd.append(field, new Blob([dl.buf], { type: ct }), `${post.id}_${i + idx}.${ext}`);
+          mediaItems.push({ type: "photo", media: `attach://${field}`, ...withCaption });
+        }
+      }
+      if (mediaItems.length >= 2) {
+        fd.append("chat_id", chatId);
+        fd.append("media", JSON.stringify(mediaItems));
+        const upGroup = await tgSendForm(baseApi, "sendMediaGroup", fd);
+        if (upGroup.ok) {
+          sentTotal += mediaItems.length;
+          if (i + 10 < combinedEntries.length) await sleep(1200);
+        }
+      }
+    }
+    if (sentTotal > 0) return { ok: true, mode: `mixed_album:${sentTotal}` };
+  }
 
   // 1. Video (download + ffmpeg silent AAC mux to prevent GIF conversion)
   if (post.media_kind !== "gallery" && /^https?:\/\//i.test(videoUrl)) {

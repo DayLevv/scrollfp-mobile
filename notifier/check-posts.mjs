@@ -682,10 +682,18 @@ export function parseListingHtml(html, pageUrl) {
   return posts;
 }
 
-export function extractVideoUrlFromHtml(html, detailUrl) {
+export function extractAllVideoUrlsFromHtml(html, detailUrl) {
   const rawHtml = String(html || "");
   const unescaped = rawHtml.replace(/\\\//g, "/").replace(/&amp;/g, "&");
   const isMedia = (u) => /\.(?:mp4|webm|m4v|m3u8)(?:[?#]|$)/i.test(u) && !/preview|thumb|sprite/i.test(u);
+  const seen = new Set();
+  const urls = [];
+  const add = (raw) => {
+    const abs = toAbs(raw, detailUrl);
+    if (!abs || seen.has(abs) || !isMedia(abs)) return;
+    seen.add(abs);
+    urls.push(abs);
+  };
 
   // 1. <video> / <source> tags inside post media
   const tagRe = /<(?:video|source)\b[^>]*>/gi;
@@ -693,24 +701,32 @@ export function extractVideoUrlFromHtml(html, detailUrl) {
   while ((m = tagRe.exec(rawHtml)) !== null) {
     const tag = m[0];
     for (const attr of ["src", "data-src", "data-video-src"]) {
-      const abs = toAbs(getAttr(tag, attr), detailUrl);
-      if (abs && isMedia(abs)) return abs;
+      add(getAttr(tag, attr));
     }
   }
 
   // 2. OpenGraph / Twitter video meta
   for (const prop of ["og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"]) {
-    const abs = toAbs(extractMetaContent(rawHtml, prop), detailUrl);
-    if (abs && isMedia(abs)) return abs;
+    add(extractMetaContent(rawHtml, prop));
   }
 
-  // 3. Fallback scan for direct media URLs in scripts/HTML
-  const urlRe = /(?:https?:)?\/\/[^"'\s<>\\]+\.(?:mp4|webm|m4v|m3u8)(?:\?[^"'\s<>\\]*)?|\/[^"'\s<>\\]+\.(?:mp4|webm|m4v|m3u8)(?:\?[^"'\s<>\\]*)?/gi;
-  while ((m = urlRe.exec(unescaped)) !== null) {
-    const abs = toAbs(m[0], detailUrl);
-    if (abs && isMedia(abs)) return abs;
+  // 3. Full /files/src/... video scan (catches lazy/JS-rendered multi-video posts!)
+  const srcVidRe =
+    /(?:https?:)?\/\/[^"'\s<>\\]+\/files\/src\/[^"'\s<>\\]+\.(?:mp4|webm|m4v|m3u8)(?:\?[^"'\s<>\\]*)?|\/files\/src\/[^"'\s<>\\]+\.(?:mp4|webm|m4v|m3u8)(?:\?[^"'\s<>\\]*)?/gi;
+  while ((m = srcVidRe.exec(unescaped)) !== null) {
+    add(m[0]);
   }
-  return "";
+
+  // 4. Fallback scan if still empty
+  if (urls.length === 0) {
+    const urlRe = /(?:https?:)?\/\/[^"'\s<>\\]+\.(?:mp4|webm|m4v|m3u8)(?:\?[^"'\s<>\\]*)?|\/[^"'\s<>\\]+\.(?:mp4|webm|m4v|m3u8)(?:\?[^"'\s<>\\]*)?/gi;
+    while ((m = urlRe.exec(unescaped)) !== null) add(m[0]);
+  }
+  return urls;
+}
+
+export function extractVideoUrlFromHtml(html, detailUrl) {
+  return extractAllVideoUrlsFromHtml(html, detailUrl)[0] || "";
 }
 
 export function extractGalleryUrlsFromHtml(html, detailUrl, expectedCount = 0) {
@@ -726,15 +742,17 @@ export function extractGalleryUrlsFromHtml(html, detailUrl, expectedCount = 0) {
     urls.push(abs);
   };
 
-  // 1. Scoped post media containers
-  const scopeChunks = [];
-  const containerRe =
-    /<(?:div|section|figure|ul|article)[^>]*class=["'][^"']*(?:post-media-item|post-media|post-gallery|swiper-slide|carousel-item|slider-item)[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|section|figure|ul|article)>/gi;
-  let cm;
-  while ((cm = containerRe.exec(rawHtml)) !== null) {
-    scopeChunks.push(cm[1]);
-  }
-  for (const chunk of scopeChunks) {
+  // 1. Balanced scoped post media containers (handles nested divs cleanly!)
+  const mediaBlocks = [
+    ...extractBalancedBlocks(rawHtml, "div", (openTag) =>
+      /class=["'][^"']*(?:post-media-item|post-media|post-gallery|swiper-slide|carousel-item|slider-item)[^"']*["']/i.test(openTag),
+    ),
+    ...extractBalancedBlocks(rawHtml, "section", (openTag) =>
+      /class=["'][^"']*(?:post-media|post-gallery)[^"']*["']/i.test(openTag),
+    ),
+  ];
+  for (const block of mediaBlocks) {
+    const chunk = block.html;
     const aRe = /<a\b[^>]*>/gi;
     let am;
     while ((am = aRe.exec(chunk)) !== null) {
@@ -807,27 +825,27 @@ export function enrichPostFromDetail(post, detailHtml, detailUrl, httpStatus = 2
     updated.status_reason = detailStatus.reason || updated.status_reason;
   }
 
-  // Extract real media URLs (video & full-res gallery images)
-  const videoUrl = extractVideoUrlFromHtml(detailHtml, detailUrl);
+  // Extract ALL real media URLs (both videos & full-res gallery images — preserves mixed posts!)
+  const videoUrls = extractAllVideoUrlsFromHtml(detailHtml, detailUrl);
+  const nonHlsVideos = videoUrls.filter((u) => !/\.m3u8(?:[?#]|$)/i.test(u));
   const galleryUrls = extractGalleryUrlsFromHtml(detailHtml, detailUrl, Number(updated.media_count) || 0);
+  if (videoUrls.length > 0) {
+    updated.video_urls = videoUrls;
+    updated.video_url = nonHlsVideos[0] || videoUrls[0];
+  }
   if (galleryUrls.length > 0) {
     updated.image_urls = galleryUrls;
   }
-  if (updated.media_kind === "gallery") {
-    if (galleryUrls.length > 0) {
-      updated.media_count = Math.max(Number(updated.media_count) || 1, galleryUrls.length);
-    } else if (videoUrl) {
-      updated.media_kind = "video";
-      updated.video_url = videoUrl;
-    }
-  } else {
-    if (videoUrl) {
-      updated.video_url = videoUrl;
-      updated.media_kind = "video";
-    } else if (galleryUrls.length > 0) {
-      updated.media_kind = "gallery";
-      updated.media_count = Math.max(Number(updated.media_count) || 1, galleryUrls.length);
-    }
+  const totalReal = nonHlsVideos.length + galleryUrls.length;
+  if (nonHlsVideos.length > 0 && galleryUrls.length > 0) {
+    updated.media_kind = "mixed";
+    updated.media_count = Math.max(Number(updated.media_count) || 1, totalReal);
+  } else if (nonHlsVideos.length > 0) {
+    updated.media_kind = "video";
+    updated.media_count = Math.max(Number(updated.media_count) || 1, nonHlsVideos.length);
+  } else if (galleryUrls.length > 0) {
+    updated.media_kind = "gallery";
+    updated.media_count = Math.max(Number(updated.media_count) || 1, galleryUrls.length);
   }
   return updated;
 }
@@ -892,16 +910,25 @@ export function buildPostMessage(
 ) {
   const meta = STATUS_META[post.status] || STATUS_META.public;
   const imgCount = Array.isArray(post.image_urls) ? post.image_urls.length : 0;
-  const count = Math.max(Number(post.media_count || 1), imgCount);
-  const isGallery = post.media_kind === "gallery";
-  const kindEmoji = isGallery ? "🖼" : "🎬";
-  const kindBadge = isGallery
-    ? count > 1
-      ? `FOTO (${count})`
-      : "FOTO"
-    : count > 1
-      ? `VIDEO (${count})`
-      : "VIDEO";
+  const vidList = Array.isArray(post.video_urls)
+    ? post.video_urls.filter((u) => !/\.m3u8(?:[?#]|$)/i.test(u))
+    : post.video_url && !/\.m3u8(?:[?#]|$)/i.test(post.video_url)
+      ? [post.video_url]
+      : [];
+  const vidCount = vidList.length;
+  const count = Math.max(Number(post.media_count || 1), imgCount + vidCount);
+  const isMixed = post.media_kind === "mixed" || (imgCount > 0 && vidCount > 0);
+  const isGallery = !isMixed && post.media_kind === "gallery";
+  const kindEmoji = isMixed ? "📦" : isGallery ? "🖼" : "🎬";
+  const kindBadge = isMixed
+    ? `MEDIA (${vidCount}V+${imgCount}F)`
+    : isGallery
+      ? count > 1
+        ? `FOTO (${count})`
+        : "FOTO"
+      : count > 1
+        ? `VIDEO (${count})`
+        : "VIDEO";
 
   const rawTags = Array.isArray(post.tags) ? post.tags : [];
   const creators = rawTags
@@ -1168,10 +1195,94 @@ async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie =
     : undefined;
   const referer = post.detail_url || `https://${post.host}/`;
   const videoUrl = String(post.video_url || "").trim();
+  const nonHlsVideos = (
+    Array.isArray(post.video_urls) && post.video_urls.length > 0
+      ? post.video_urls
+      : videoUrl
+        ? [videoUrl]
+        : []
+  ).filter((u) => /^https?:\/\//i.test(u) && !/\.m3u8(?:[?#]|$)/i.test(u));
   const imageUrls = Array.isArray(post.image_urls)
     ? post.image_urls.filter((u) => /^https?:\/\//i.test(u))
     : [];
   let extraNote = "";
+
+  // 0. MULTI-MEDIA / MIXED ALBUM (2+ videos, or photos + videos in 1 single Telegram album!)
+  const combinedEntries = [
+    ...nonHlsVideos.map((url) => ({ kind: "video", url })),
+    ...imageUrls.map((url) => ({ kind: "photo", url })),
+  ];
+  if (combinedEntries.length >= 2 && (nonHlsVideos.length >= 2 || (nonHlsVideos.length >= 1 && imageUrls.length >= 1))) {
+    const albumCaption = buildPostCaptionSafe(post, matchedTags, { includeLink: true, extraNote });
+    if (cache && !cache.mediaMap) cache.mediaMap = new Map();
+    const mediaCache = cache ? cache.mediaMap : new Map();
+    let sentTotal = 0;
+    let firstMsgId = null;
+
+    for (let i = 0; i < combinedEntries.length; i += 10) {
+      const chunk = combinedEntries.slice(i, i + 10);
+      const fd = new FormData();
+      const mediaItems = [];
+      let added = 0;
+      for (let idx = 0; idx < chunk.length; idx++) {
+        const entry = chunk[idx];
+        const field = `media${idx}`;
+        const withCaption = i === 0 && added === 0 ? { caption: albumCaption, parse_mode: "HTML" } : {};
+        if (entry.kind === "video") {
+          if (!mediaCache.has(entry.url)) {
+            const prep = await prepareVideoPayload(entry.url, referer, cookie).catch(() => ({ ok: false }));
+            mediaCache.set(entry.url, prep);
+          }
+          const prep = mediaCache.get(entry.url);
+          if (prep && prep.ok) {
+            fd.append(field, new Blob([prep.buf], { type: prep.contentType }), `${post.id}_${i + idx}.${prep.ext}`);
+            mediaItems.push({
+              type: "video",
+              media: `attach://${field}`,
+              supports_streaming: true,
+              ...(prep.meta?.duration ? { duration: prep.meta.duration } : {}),
+              ...(prep.meta?.width ? { width: prep.meta.width } : {}),
+              ...(prep.meta?.height ? { height: prep.meta.height } : {}),
+              ...withCaption,
+            });
+            added++;
+          }
+        } else {
+          if (!mediaCache.has(entry.url)) {
+            const dl = await downloadMediaBuffer(entry.url, referer, cookie, 9 * 1024 * 1024).catch(() => ({ ok: false }));
+            mediaCache.set(entry.url, dl);
+          }
+          const dl = mediaCache.get(entry.url);
+          if (dl && dl.ok) {
+            const ct = dl.contentType || "image/jpeg";
+            const ext = ct.includes("png") ? "png" : ct.includes("webp") ? "webp" : "jpg";
+            fd.append(field, new Blob([dl.buf], { type: ct }), `${post.id}_${i + idx}.${ext}`);
+            mediaItems.push({
+              type: "photo",
+              media: `attach://${field}`,
+              ...withCaption,
+            });
+            added++;
+          }
+        }
+      }
+      if (mediaItems.length >= 2) {
+        fd.append("chat_id", chatId);
+        fd.append("media", JSON.stringify(mediaItems));
+        const upGroup = await tgSendForm(baseApi, "sendMediaGroup", fd);
+        if (upGroup.ok) {
+          if (firstMsgId === null && Array.isArray(upGroup.data?.result)) {
+            firstMsgId = upGroup.data.result[0]?.message_id || null;
+          }
+          sentTotal += mediaItems.length;
+          if (i + 10 < combinedEntries.length) await sleep(1200);
+        }
+      }
+    }
+    if (sentTotal > 0) {
+      return { ok: true, mode: `mixed_album:${sentTotal}`, messageId: firstMsgId, isCaption: true, includeLink: true, noButton: true };
+    }
+  }
 
   // 1. REAL VIDEO — prefer download + ffmpeg silent-audio mux so Telegram NEVER turns short/silent MP4s into GIFs!
   if (post.media_kind !== "gallery" && /^https?:\/\//i.test(videoUrl)) {
