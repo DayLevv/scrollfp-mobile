@@ -10,6 +10,11 @@ on:
         required: false
         type: boolean
         default: true
+      test_alert:
+        description: "Kirim 3 simulasi alert teknis ke Scroll Fap Alert (tanpa ubah state)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -52,6 +57,7 @@ jobs:
           IDOLFAP_COOKIE: ${{ secrets.IDOLFAP_COOKIE }}
           IDOLFAKE_COOKIE: ${{ secrets.IDOLFAKE_COOKIE }}
           SEND_LATEST: ${{ github.event.inputs.send_latest || 'false' }}
+          TEST_ALERT: ${{ github.event.inputs.test_alert || 'false' }}
         run: node repo/notifier/check-posts.mjs --config repo/notifier/config.json --state state/state.json
 
       - name: Save state to notifier-state branch

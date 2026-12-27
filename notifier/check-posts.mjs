@@ -22,9 +22,9 @@ const LOCKED_RE =
   /\b(?:exclusive\s+content|access\s+to\s+hidden\s+materials|members[- ]only|premium[- ]only|vip[- ]only|paywall|locked\s+content|subscriber[- ]only)\b|subscribe\s+to\s+(?:view|unlock|watch)|(?:class|id)=["'][^"']*\b(?:icon-lock|fa-lock|is-locked|tag-locked|post-locked|exclusive-badge|locked-badge|lock-overlay|private-badge|unpublic-badge)\b/i;
 
 const STATUS_META = {
-  public: { emoji: "🔓", label: "Publik / Unlock" },
-  locked: { emoji: "🔒", label: "Terkunci / Eksklusif" },
-  unpublic: { emoji: "👁️‍🗨️", label: "Unpublik / Privat" },
+  public: { emoji: "🔓", label: "Publik" },
+  locked: { emoji: "🔒", label: "Terkunci" },
+  unpublic: { emoji: "👁‍🗨", label: "Unpublik" },
 };
 
 function parseArgs(argv) {
@@ -34,6 +34,7 @@ function parseArgs(argv) {
     dryRun: false,
     writeState: false,
     sendLatest: process.env.SEND_LATEST === "true",
+    testAlert: process.env.TEST_ALERT === "true",
     fixtures: {},
   };
   for (let i = 0; i < argv.length; i++) {
@@ -43,6 +44,7 @@ function parseArgs(argv) {
     else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--write-state") args.writeState = true;
     else if (a === "--send-latest") args.sendLatest = true;
+    else if (a === "--test-alert") args.testAlert = true;
     else if (a === "--fixture" && argv[i + 1]) {
       const pair = argv[++i];
       const eq = pair.indexOf("=");
@@ -580,7 +582,7 @@ export function parseListingHtml(html, pageUrl) {
       host,
       title: enrichTitleFromTags(title, tags, id),
       media_kind: mediaKind,
-      media_count: mediaKind === "gallery" ? mediaCount : 1,
+      media_count: mediaCount && mediaCount > 0 ? mediaCount : 1,
       thumbnail_url: thumb,
       detail_url: finalDetailUrl,
       tags,
@@ -655,40 +657,94 @@ export function shouldNotifyPost(post, prefs) {
   return { notify: true, matchedTags };
 }
 
-export function buildPostMessage(post, matchedTags = []) {
+function formatWibTime(date = new Date()) {
+  try {
+    return (
+      new Intl.DateTimeFormat("id-ID", {
+        timeZone: "Asia/Jakarta",
+        day: "2-digit",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      })
+        .format(date)
+        .replace(/\./g, ":") + " WIB"
+    );
+  } catch {
+    return date.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+  }
+}
+
+export function buildPostMessage(post, matchedTags = [], { maxTags = 12, includeLink = false, now = new Date() } = {}) {
   const meta = STATUS_META[post.status] || STATUS_META.public;
-  const kind =
-    post.media_kind === "gallery"
-      ? `GALERI${post.media_count && post.media_count > 1 ? ` (${post.media_count} foto)` : ""}`
-      : "VIDEO";
+  const count = Number(post.media_count || 1);
+  const isGallery = post.media_kind === "gallery";
+  const kindEmoji = isGallery ? "🖼" : "🎬";
+  const kindLabel = isGallery
+    ? count > 1
+      ? `${count} Foto`
+      : "Galeri"
+    : count > 1
+      ? `${count} Video`
+      : "Video";
+
+  const rawTags = Array.isArray(post.tags) ? post.tags : [];
+  const creators = rawTags
+    .filter((t) => t && typeof t === "object" && t.isAuthor && t.label)
+    .map((t) => escapeHtml(String(t.label).trim()))
+    .filter(Boolean);
+  const otherTags = rawTags
+    .filter((t) => {
+      if (typeof t === "string") return Boolean(t.trim());
+      return Boolean(t && t.label && !t.isAuthor);
+    })
+    .map((t) => escapeHtml(typeof t === "string" ? t.trim() : String(t.label).trim()))
+    .filter(Boolean);
 
   const lines = [
-    `<b>${escapeHtml(post.title || post.id)}</b>`,
-    `${meta.emoji} ${escapeHtml(meta.label)} · ${escapeHtml(kind)} · ${escapeHtml(post.host)}`,
-    `ID: <code>${escapeHtml(post.id)}</code>`,
+    `${kindEmoji} <b>${escapeHtml(post.title || post.id)}</b>`,
+    "",
+    `${meta.emoji} <b>${escapeHtml(meta.label)}</b>  ·  ${escapeHtml(kindLabel)}  ·  <code>${escapeHtml(post.host)}</code>`,
   ];
 
+  const metaBits = [];
+  if (creators.length > 0) metaBits.push(`👤 <b>${creators.slice(0, 2).join(", ")}</b>`);
+  metaBits.push(`ID <code>${escapeHtml(post.id)}</code>`);
+  lines.push(metaBits.join("  ·  "));
+
   if (Array.isArray(matchedTags) && matchedTags.length > 0) {
-    lines.push(`⭐ Match: <b>${escapeHtml(matchedTags.join(", "))}</b>`);
+    lines.push(`⭐ <b>Match:</b> <code>${escapeHtml(matchedTags.join(", "))}</code>`);
   }
 
-  if (Array.isArray(post.tags) && post.tags.length > 0) {
-    const tagText = post.tags
-      .slice(0, 14)
-      .map((t) => escapeHtml(typeof t === "string" ? t : t?.label || ""))
-      .filter(Boolean)
-      .join(", ");
-    if (tagText) lines.push(`Tags: ${tagText}`);
+  if (otherTags.length > 0 && maxTags > 0) {
+    const shown = otherTags.slice(0, maxTags);
+    const extra = otherTags.length - shown.length;
+    lines.push(`🏷 ${shown.join(" · ")}${extra > 0 ? ` <i>(+${extra})</i>` : ""}`);
   }
 
   if (post.status_reason && post.status !== "public") {
     lines.push(`<i>${escapeHtml(post.status_reason)}</i>`);
   }
 
-  if (post.detail_url) {
-    lines.push(`🔗 <a href="${escapeHtml(post.detail_url)}">Buka postingan</a>`);
+  lines.push(`🕒 ${escapeHtml(formatWibTime(now))}`);
+
+  if (includeLink && post.detail_url) {
+    lines.push("", `↗️ <a href="${escapeHtml(post.detail_url)}">Buka Postingan</a>`);
   }
   return lines.join("\n");
+}
+
+function buildPostCaptionSafe(post, matchedTags = [], options = {}) {
+  for (const maxTags of [12, 8, 5, 3, 0]) {
+    const text = buildPostMessage(post, matchedTags, { ...options, maxTags });
+    if (text.length <= 1024) return text;
+  }
+  return buildPostMessage({ ...post, title: String(post.title || post.id).slice(0, 120) }, matchedTags, {
+    ...options,
+    maxTags: 0,
+  }).slice(0, 1024);
 }
 
 async function fetchPage(url, { cookie = "", referer = "" } = {}) {
@@ -746,8 +802,12 @@ async function tgSendForm(baseApi, method, formData) {
 }
 
 async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie = "") {
-  const text = buildPostMessage(post, matchedTags);
-  const caption = text.slice(0, 1024);
+  const hasButton = /^https?:\/\//i.test(post.detail_url || "");
+  const replyMarkup = hasButton
+    ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
+    : undefined;
+  const caption = buildPostCaptionSafe(post, matchedTags, { includeLink: !hasButton });
+  const text = buildPostMessage(post, matchedTags, { includeLink: !hasButton });
   const thumb = post.thumbnail_url || "";
 
   if (/^https?:\/\//i.test(thumb)) {
@@ -756,6 +816,7 @@ async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie =
       photo: thumb,
       caption,
       parse_mode: "HTML",
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
     });
     if (direct.ok) return { ok: true, mode: "photo_url" };
 
@@ -777,6 +838,7 @@ async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie =
           fd.append("chat_id", chatId);
           fd.append("caption", caption);
           fd.append("parse_mode", "HTML");
+          if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
           fd.append("photo", new Blob([buf], { type: ct }), `${post.id}.${ext}`);
           const up = await tgSendForm(baseApi, "sendPhoto", fd);
           if (up.ok) return { ok: true, mode: "photo_upload" };
@@ -792,6 +854,7 @@ async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie =
     text,
     parse_mode: "HTML",
     disable_web_page_preview: false,
+    ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
   });
   if (!msg.ok) {
     throw new Error(`Telegram sendMessage gagal (${msg.status}): ${msg.data?.description || "unknown"}`);
@@ -964,6 +1027,28 @@ async function run() {
   const alertBot = rawAlertBot || radarBot;
   const alertDedicated = Boolean(rawAlertBot && radarBot && rawAlertBot.token !== radarBot.token);
   const canSendTg = !args.dryRun && Boolean(radarBot || alertBot);
+
+  if (args.testAlert) {
+    const simState = { alertCooldowns: {} };
+    const cases = [
+      ["sim:cloudflare", "idolfap.com [SIMULASI]", "Kena Cloudflare challenge (HTTP 403) di https://idolfap.com/"],
+      ["sim:token", "Bot Scroll Fap Radar [SIMULASI]", "Token Telegram ditolak/revoked (HTTP 401). Segera perbarui secret token di GitHub Actions."],
+      ["sim:html", "idolfake.org [SIMULASI]", "0 post terdeteksi di https://idolfake.org/ (struktur HTML mungkin berubah atau butuh cookie)"],
+    ];
+    if (!canSendTg || !alertBot) {
+      for (const [key, title, detail] of cases) {
+        console.log(`[dry-run test-alert] ${key} :: ${title} — ${detail}`);
+      }
+      return;
+    }
+    const cooldownHours = Number(config.errorAlertCooldownHours || 6);
+    const cooldownMs = cooldownHours * 3600 * 1000;
+    for (const [key, title, detail] of cases) {
+      await sendAlert(alertBot, simState, key, title, `${detail}\n\n(Ini pesan simulasi uji coba — tidak ada error asli.)`, cooldownMs, cooldownHours);
+    }
+    console.log("[test-alert] 3 simulasi alert terkirim (state utama tidak diubah).");
+    return;
+  }
 
   if (!args.dryRun && !radarBot) {
     throw new Error("TG_RADAR_BOT_TOKEN/TG_RADAR_CHAT_ID (atau fallback TG_BOT_TOKEN/TG_CHAT_ID) wajib diset.");
