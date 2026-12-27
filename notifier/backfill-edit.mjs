@@ -1,27 +1,30 @@
 #!/usr/bin/env node
 /**
- * Scroll Fap Radar — Bulk in-place message editor for Telegram channels (SR / IF / FK).
- * Reads a Telegram Desktop JSON export (`result.json`), rebuilds each bot post caption
- * using the latest `buildPostMessage` template from `check-posts.mjs`, and edits it in place.
+ * Scroll Fap Radar — Bulk in-place message & GIF->VIDEO editor for Telegram channels (IF / FK / SR).
+ * Supports single-channel Telegram Desktop JSON (`result.json`), pre-parsed `{ chatId, items }`,
+ * or combined multi-channel `{ channels: [{ name, chatId, items }] }`.
  *
  * Usage:
  *   $env:TG_RADAR_BOT_TOKEN = Read-Host "Token @ScrollFapRadarBot"
- *   node notifier/backfill-edit.mjs --export "C:\path\to\result.json" --chat-id "-1005632461579" --dry-run
- *   node notifier/backfill-edit.mjs --export "C:\path\to\result.json" --chat-id "-1005632461579"
- *   node notifier/backfill-edit.mjs --export "C:\path\to\result.json" --chat-id "-1005632461579" --fetch-stats
+ *   node notifier/backfill-edit.mjs --export notifier/backfill-all.json --dry-run
+ *   node notifier/backfill-edit.mjs --export notifier/backfill-all.json --fetch-stats --replace-gifs
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import dns from "node:dns";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-dns.setDefaultResultOrder("ipv4first");
 import {
   buildPostMessage,
   enrichPostFromDetail,
   extractStatsFromHtml,
+  extractVideoUrlFromHtml,
   parseListingHtml,
 } from "./check-posts.mjs";
+
+dns.setDefaultResultOrder("ipv4first");
 
 const DEFAULT_UA =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
@@ -32,6 +35,7 @@ function parseArgs(argv) {
     chatId: String(process.env.TG_CHAT_ID || "").trim(),
     dryRun: false,
     fetchStats: false,
+    replaceGifs: false,
     limit: 0,
     delayMs: 1100,
     onlyOld: false,
@@ -42,6 +46,7 @@ function parseArgs(argv) {
     else if (a === "--chat-id" && argv[i + 1]) args.chatId = String(argv[++i]).trim();
     else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--fetch-stats") args.fetchStats = true;
+    else if (a === "--replace-gifs") args.replaceGifs = true;
     else if (a === "--only-old") args.onlyOld = true;
     else if (a === "--limit" && argv[i + 1]) args.limit = Number(argv[++i]) || 0;
     else if (a === "--delay-ms" && argv[i + 1]) args.delayMs = Math.max(300, Number(argv[++i]) || 1100);
@@ -51,6 +56,76 @@ function parseArgs(argv) {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+let _ffmpegOk = null;
+function hasFfmpeg() {
+  if (_ffmpegOk !== null) return _ffmpegOk;
+  try {
+    execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+    execFileSync("ffprobe", ["-version"], { stdio: "ignore" });
+    _ffmpegOk = true;
+  } catch {
+    _ffmpegOk = false;
+  }
+  return _ffmpegOk;
+}
+
+function muxSilentAudio(buf, origExt = "mp4") {
+  if (!hasFfmpeg()) return null;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sfp-gif-"));
+  const inFile = path.join(tmpDir, `in.${origExt}`);
+  const outFile = path.join(tmpDir, "out.mp4");
+  try {
+    fs.writeFileSync(inFile, Buffer.from(buf));
+    let hasAudio = false;
+    let width = 0;
+    let height = 0;
+    let duration = 0;
+    try {
+      const probe = execFileSync(
+        "ffprobe",
+        ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", inFile],
+        { encoding: "utf8", timeout: 15000 },
+      );
+      const info = JSON.parse(probe || "{}");
+      const streams = Array.isArray(info.streams) ? info.streams : [];
+      hasAudio = streams.some((s) => s.codec_type === "audio");
+      const vs = streams.find((s) => s.codec_type === "video");
+      if (vs) {
+        width = Math.round(Number(vs.width || 0));
+        height = Math.round(Number(vs.height || 0));
+      }
+      duration = Math.ceil(Number(info.format?.duration || vs?.duration || 0));
+    } catch {
+      // continue to mux
+    }
+
+    const args = ["-y", "-i", inFile];
+    if (!hasAudio) args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100");
+    args.push("-map", "0:v:0", "-map", hasAudio ? "0:a:0" : "1:a:0");
+    if (origExt === "mp4") {
+      args.push("-c:v", "copy");
+    } else {
+      args.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p");
+    }
+    args.push("-c:a", hasAudio ? "copy" : "aac", "-b:a", "64k", "-shortest", "-movflags", "+faststart", outFile);
+    execFileSync("ffmpeg", args, { stdio: "ignore", timeout: 45000 });
+    const outBuf = fs.readFileSync(outFile);
+    if (outBuf.byteLength > 0 && outBuf.byteLength <= 49 * 1024 * 1024) {
+      return { buf: outBuf, width, height, duration };
+    }
+    return null;
+  } catch (err) {
+    console.warn("[warn] ffmpeg mux gagal:", err.message);
+    return null;
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore
+    }
+  }
 }
 
 function flattenTextEntities(textField) {
@@ -76,14 +151,13 @@ export function parseExportedMessage(msg) {
   const { plain, links } = flattenTextEntities(msg.text);
   const text = plain.trim();
   if (!text) return null;
-
-  // Skip system/help/activation messages
   if (/Scroll Fap Radar aktif|Perintah Scroll Fap Radar|Status Scroll Fap Radar/i.test(text)) return null;
 
-  // Find post URL (prefer idolfap/idolfake /post/ URL)
   const urlFromText = (text.match(/https?:\/\/(?:www\.)?(?:idolfap\.com|idolfake\.org)\/[^\s]+/i) || [])[0] || "";
+  const btnUrl = msg.inline_bot_buttons?.[0]?.[0]?.data || "";
   const detailUrl =
     links.find((u) => /idolfap\.com|idolfake\.org/i.test(u)) ||
+    (/^https?:\/\//i.test(btnUrl) ? btnUrl : "") ||
     urlFromText ||
     links.find((u) => /^https?:\/\//i.test(u)) ||
     "";
@@ -101,14 +175,11 @@ export function parseExportedMessage(msg) {
   const id = idMatch[1];
 
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  // First non-empty line is the title (strip leading emoji / [VIDEO] / [FOTO (N)] badges)
-  let title = lines[0] || id;
-  title = title
+  let title = (lines[0] || id)
     .replace(/^(?:🎬|🖼|🎥|📷)\s*/u, "")
     .replace(/^\[(?:VIDEO|FOTO)(?:\s*\(\d+\))?\]\s*/i, "")
     .trim();
 
-  // Detect media_kind & count
   let mediaKind = "video";
   let mediaCount = 1;
   if (/\[FOTO(?:\s*\((\d+)\))?\]|GALERI/i.test(text) || /^🖼/u.test(lines[0] || "")) {
@@ -120,7 +191,6 @@ export function parseExportedMessage(msg) {
     if (cm) mediaCount = Number(cm[1] || cm[2]) || 1;
   }
 
-  // Detect status
   let status = "public";
   let statusReason = "";
   if (/👁‍🗨|Unpublik/i.test(text)) {
@@ -131,7 +201,6 @@ export function parseExportedMessage(msg) {
     statusReason = "Konten eksklusif / terkunci";
   }
 
-  // Parse creator (strip noisy "creator's profile"), match tags, rating, likes, tags
   const tags = [];
   const creatorLine = lines.find((l) => l.startsWith("👤"));
   if (creatorLine) {
@@ -168,19 +237,18 @@ export function parseExportedMessage(msg) {
 
   const rMatch = text.match(/Rating:\s*(-?\d+(?:\.\d{1,2})?)/i);
   const lMatch = text.match(/♥\s*(\d{1,7})/);
-  const rating = rMatch ? rMatch[1] : "";
-  const likes = lMatch ? lMatch[1] : "";
-
   const isOldFormat =
     !/^\[(?:VIDEO|FOTO)/i.test((lines[0] || "").replace(/^(?:🎬|🖼)\s*/u, "")) ||
     !/:\d{2}:\d{2}\s*WIB/.test(text) ||
     /creator(?:'s)? profile/i.test(text);
   const hasMedia = Boolean(msg.media_type || msg.photo || msg.file);
+  const isAnimation = msg.media_type === "animation";
   const sentDate = msg.date ? new Date(msg.date) : new Date();
 
   return {
     messageId: Number(msg.id),
     hasMedia,
+    isAnimation,
     isOldFormat,
     matchedTags,
     extraNote,
@@ -195,8 +263,8 @@ export function parseExportedMessage(msg) {
       tags,
       status,
       status_reason: statusReason,
-      rating,
-      likes,
+      rating: rMatch ? rMatch[1] : "",
+      likes: lMatch ? lMatch[1] : "",
     },
   };
 }
@@ -221,6 +289,22 @@ async function tgCall(baseApi, method, body, attempt = 0) {
   return { ok: res.ok && data.ok !== false, status: res.status, data };
 }
 
+async function tgSendForm(baseApi, method, formData, attempt = 0) {
+  const res = await fetch(`${baseApi}/${method}`, { method: "POST", body: formData });
+  let data = {};
+  try {
+    data = await res.json();
+  } catch {
+    data = {};
+  }
+  if (res.status === 429 && attempt < 3) {
+    const waitSec = Number(data?.parameters?.retry_after || 5);
+    await sleep(Math.min(waitSec + 1, 35) * 1000);
+    return tgSendForm(baseApi, method, formData, attempt + 1);
+  }
+  return { ok: res.ok && data.ok !== false, status: res.status, data };
+}
+
 async function fetchText(url, referer = "", cookie = "") {
   const res = await fetch(url, {
     headers: {
@@ -232,6 +316,22 @@ async function fetchText(url, referer = "", cookie = "") {
   });
   if (!res.ok) return { ok: false, status: res.status, html: "" };
   return { ok: true, status: res.status, html: await res.text() };
+}
+
+async function downloadVideo(url, referer = "", cookie = "") {
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": DEFAULT_UA,
+      ...(referer ? { Referer: referer } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+  });
+  if (!res.ok) return null;
+  const buf = await res.arrayBuffer();
+  if (!buf || buf.byteLength === 0 || buf.byteLength > 49 * 1024 * 1024) return null;
+  const ct = res.headers.get("content-type") || "";
+  const ext = ct.includes("webm") || /\.webm(?:[?#]|$)/i.test(url) ? "webm" : "mp4";
+  return { buf, ext };
 }
 
 function pickBetterRating(current, candidate) {
@@ -257,126 +357,194 @@ function buildCaptionSafe(post, matchedTags, opts) {
 async function run() {
   const args = parseArgs(process.argv.slice(2));
   if (!args.exportPath || !fs.existsSync(args.exportPath)) {
-    throw new Error("File --export result.json tidak ditemukan.");
+    throw new Error("File --export JSON tidak ditemukan.");
   }
 
   const raw = JSON.parse(fs.readFileSync(args.exportPath, "utf8"));
-  const exportChatId = raw.chatId
-    ? String(raw.chatId)
-    : raw.id
-      ? String(raw.id).startsWith("-100")
-        ? String(raw.id)
-        : `-100${raw.id}`
-      : "";
-  const chatId = args.chatId || exportChatId;
-  if (!args.dryRun && !chatId) {
-    throw new Error("--chat-id wajib diisi (atau pastikan JSON export punya field id).");
-  }
-
   const token = String(process.env.TG_RADAR_BOT_TOKEN || "").trim().replace(/^bot(?=\d+:)/i, "");
   if (!args.dryRun && !token) {
     throw new Error("TG_RADAR_BOT_TOKEN wajib diset (atau pakai --dry-run).");
   }
   const baseApi = token ? `https://api.telegram.org/bot${token}` : "";
 
-  const isPreparsed = Array.isArray(raw.items) && !Array.isArray(raw.messages);
-  let items = isPreparsed
-    ? raw.items.map((it) => ({ ...it, sentDate: it.sentDate ? new Date(it.sentDate) : new Date() }))
-    : (Array.isArray(raw.messages) ? raw.messages : []).map(parseExportedMessage).filter(Boolean);
-  const totalScanned = isPreparsed ? raw.items.length : (raw.messages || []).length;
-  if (args.onlyOld) items = items.filter((it) => it.isOldFormat);
-  if (args.limit > 0) items = items.slice(-args.limit);
+  // Normalize into list of channels
+  let channels = [];
+  if (Array.isArray(raw.channels)) {
+    channels = raw.channels.map((ch) => ({
+      name: ch.name || ch.chatId,
+      chatId: String(ch.chatId || ""),
+      items: (ch.items || []).map((it) => ({ ...it, sentDate: it.sentDate ? new Date(it.sentDate) : new Date() })),
+    }));
+  } else {
+    const exportChatId = raw.chatId
+      ? String(raw.chatId)
+      : raw.id
+        ? String(raw.id).startsWith("-100")
+          ? String(raw.id)
+          : `-100${raw.id}`
+        : "";
+    const isPreparsed = Array.isArray(raw.items) && !Array.isArray(raw.messages);
+    const items = isPreparsed
+      ? raw.items.map((it) => ({ ...it, sentDate: it.sentDate ? new Date(it.sentDate) : new Date() }))
+      : (Array.isArray(raw.messages) ? raw.messages : []).map(parseExportedMessage).filter(Boolean);
+    channels = [{ name: raw.name || exportChatId, chatId: args.chatId || exportChatId, items }];
+  }
 
-  console.log(`[scan] ${items.length} post ditemukan dari ${totalScanned} pesan (chat: ${chatId || "-"})`);
-
-  // Cache homepage listings for live rating lookup when --fetch-stats is enabled.
+  // Shared caches across IF / FK / SR so each unique post is fetched & muxed ONLY ONCE!
+  const allHosts = new Set();
+  for (const ch of channels) {
+    for (const it of ch.items) allHosts.add(it.post.host);
+  }
   const homeStats = new Map();
   if (args.fetchStats) {
-    for (const host of new Set(items.map((it) => it.post.host))) {
+    for (const host of allHosts) {
+      const hostCookie = host.includes("idolfake") ? process.env.IDOLFAKE_COOKIE || "" : process.env.IDOLFAP_COOKIE || "";
       try {
-        const hr = await fetchText(`https://${host}/`);
+        const hr = await fetchText(`https://${host}/`, "", hostCookie);
         if (hr.ok) {
           for (const p of parseListingHtml(hr.html, `https://${host}/`)) {
             homeStats.set(`${host}:${p.id}`, { rating: p.rating || "", likes: p.likes || "" });
           }
+          console.log(`[home] ${host}: cached ${homeStats.size} stats`);
         }
       } catch (err) {
         console.warn(`[warn] gagal fetch homepage ${host}:`, err.message);
       }
     }
   }
+  const detailCache = new Map(); // key -> { ok, status, html }
+  const muxedVideoCache = new Map(); // key -> { buf, width, height, duration } | null
 
-  let edited = 0;
-  let skipped = 0;
-  let failed = 0;
+  let totalEdited = 0;
+  let totalReplaced = 0;
+  let totalSkipped = 0;
+  let totalFailed = 0;
 
-  for (const item of items) {
-    let post = { ...item.post };
-    if (args.fetchStats) {
-      const hs = homeStats.get(`${post.host}:${post.id}`);
-      if (hs?.rating) post.rating = pickBetterRating(post.rating, hs.rating);
-      if (hs?.likes) post.likes = hs.likes;
-      const hostCookie =
-        post.host.includes("idolfake") ? process.env.IDOLFAKE_COOKIE || "" : process.env.IDOLFAP_COOKIE || "";
-      try {
-        const dr = await fetchText(post.detail_url, `https://${post.host}/`, hostCookie);
-        if (dr.ok) {
+  for (const ch of channels) {
+    let items = ch.items;
+    if (args.onlyOld) items = items.filter((it) => it.isOldFormat);
+    if (args.limit > 0) items = items.slice(-args.limit);
+    console.log(`\n=== [${ch.name}] chat=${ch.chatId} items=${items.length} anim=${items.filter((i) => i.isAnimation).length} ===`);
+
+    for (const item of items) {
+      let post = { ...item.post };
+      const key = `${post.host}:${post.id}`;
+      const hostCookie = post.host.includes("idolfake") ? process.env.IDOLFAKE_COOKIE || "" : process.env.IDOLFAP_COOKIE || "";
+
+      if (!args.dryRun && (args.fetchStats || (args.replaceGifs && item.isAnimation))) {
+        const hs = homeStats.get(key);
+        if (hs?.rating) post.rating = pickBetterRating(post.rating, hs.rating);
+        if (hs?.likes) post.likes = hs.likes;
+
+        if (!detailCache.has(key)) {
+          try {
+            detailCache.set(key, await fetchText(post.detail_url, `https://${post.host}/`, hostCookie));
+          } catch (err) {
+            console.warn(`[warn] detail ${post.detail_url}:`, err.message);
+            detailCache.set(key, { ok: false, status: 0, html: "" });
+          }
+        }
+        const dr = detailCache.get(key);
+        if (dr && dr.ok) {
           post = enrichPostFromDetail(post, dr.html, post.detail_url, dr.status);
           const ds = extractStatsFromHtml(dr.html);
           if (ds.rating) post.rating = pickBetterRating(post.rating, ds.rating);
           if (ds.likes) post.likes = ds.likes;
         }
-      } catch (err) {
-        console.warn(`[warn] gagal fetch detail ${post.detail_url}:`, err.message);
       }
+
+      const hasButton = /^https?:\/\//i.test(post.detail_url || "");
+      const replyMarkup = hasButton
+        ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
+        : undefined;
+      const opts = { includeLink: !hasButton, now: item.sentDate, extraNote: item.extraNote || "" };
+      const newText = item.hasMedia
+        ? buildCaptionSafe(post, item.matchedTags || [], opts)
+        : buildPostMessage(post, item.matchedTags || [], opts);
+
+      if (args.dryRun) {
+        console.log(`[dry-run] ${ch.name} #${item.messageId} ${item.isAnimation && args.replaceGifs ? "[GIF->VIDEO]" : "[CAPTION]"} ${post.host}#${post.id}`);
+        if (item.isAnimation && args.replaceGifs) totalReplaced++;
+        else totalEdited++;
+        continue;
+      }
+
+      // Convert GIF (animation) -> real VIDEO in place via ffmpeg silent-AAC mux + editMessageMedia
+      if (args.replaceGifs && item.isAnimation && hasFfmpeg()) {
+        if (!muxedVideoCache.has(key)) {
+          let prepared = null;
+          const dr = detailCache.get(key);
+          const videoUrl = dr?.ok ? extractVideoUrlFromHtml(dr.html, post.detail_url) : "";
+          if (videoUrl && !/\.m3u8(?:[?#]|$)/i.test(videoUrl)) {
+            try {
+              const dl = await downloadVideo(videoUrl, post.detail_url, hostCookie);
+              if (dl) prepared = muxSilentAudio(dl.buf, dl.ext);
+            } catch (err) {
+              console.warn(`[warn] download video ${key}:`, err.message);
+            }
+          }
+          muxedVideoCache.set(key, prepared);
+        }
+        const mv = muxedVideoCache.get(key);
+        if (mv) {
+          const mediaObj = {
+            type: "video",
+            media: "attach://video",
+            caption: newText,
+            parse_mode: "HTML",
+            supports_streaming: true,
+            ...(mv.width > 0 ? { width: mv.width } : {}),
+            ...(mv.height > 0 ? { height: mv.height } : {}),
+            ...(mv.duration > 0 ? { duration: mv.duration } : {}),
+          };
+          const fd = new FormData();
+          fd.append("chat_id", ch.chatId);
+          fd.append("message_id", String(item.messageId));
+          fd.append("media", JSON.stringify(mediaObj));
+          if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
+          fd.append("video", new Blob([mv.buf], { type: "video/mp4" }), `${post.id}.mp4`);
+          const rep = await tgSendForm(baseApi, "editMessageMedia", fd);
+          if (rep.ok) {
+            totalReplaced++;
+            console.log(`[gif->video] ${ch.name} #${item.messageId} -> ${key}`);
+            await sleep(args.delayMs);
+            continue;
+          }
+          console.warn(`[warn] editMessageMedia gagal ${ch.name} #${item.messageId}: ${rep.data?.description || rep.status}, fallback ke caption`);
+        }
+      }
+
+      const res = item.hasMedia
+        ? await tgCall(baseApi, "editMessageCaption", {
+            chat_id: ch.chatId,
+            message_id: item.messageId,
+            caption: newText,
+            parse_mode: "HTML",
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+          })
+        : await tgCall(baseApi, "editMessageText", {
+            chat_id: ch.chatId,
+            message_id: item.messageId,
+            text: newText,
+            parse_mode: "HTML",
+            disable_web_page_preview: false,
+            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+          });
+
+      if (res.ok) {
+        totalEdited++;
+        console.log(`[edited] ${ch.name} #${item.messageId} -> ${key}`);
+      } else if (/message is not modified/i.test(String(res.data?.description || ""))) {
+        totalSkipped++;
+      } else {
+        totalFailed++;
+        console.error(`[fail] ${ch.name} #${item.messageId}: ${res.data?.description || res.status}`);
+      }
+      await sleep(args.delayMs);
     }
-
-    const hasButton = /^https?:\/\//i.test(post.detail_url || "");
-    const replyMarkup = hasButton
-      ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
-      : undefined;
-    const opts = { includeLink: !hasButton, now: item.sentDate, extraNote: item.extraNote || "" };
-    const newText = item.hasMedia
-      ? buildCaptionSafe(post, item.matchedTags || [], opts)
-      : buildPostMessage(post, item.matchedTags || [], opts);
-
-    if (args.dryRun) {
-      console.log(`--- msg #${item.messageId} (${item.hasMedia ? "caption" : "text"}) ---\n${newText}\n`);
-      edited++;
-      continue;
-    }
-
-    const res = item.hasMedia
-      ? await tgCall(baseApi, "editMessageCaption", {
-          chat_id: chatId,
-          message_id: item.messageId,
-          caption: newText,
-          parse_mode: "HTML",
-          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-        })
-      : await tgCall(baseApi, "editMessageText", {
-          chat_id: chatId,
-          message_id: item.messageId,
-          text: newText,
-          parse_mode: "HTML",
-          disable_web_page_preview: false,
-          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-        });
-
-    if (res.ok) {
-      edited++;
-      console.log(`[edited] msg #${item.messageId} -> ${post.host} #${post.id}`);
-    } else if (/message is not modified/i.test(String(res.data?.description || ""))) {
-      skipped++;
-      console.log(`[unchanged] msg #${item.messageId}`);
-    } else {
-      failed++;
-      console.error(`[fail] msg #${item.messageId}: ${res.data?.description || res.status}`);
-    }
-    await sleep(args.delayMs);
   }
 
-  console.log(`[done] edited=${edited} skipped=${skipped} failed=${failed}`);
+  console.log(`\n[done] edited=${totalEdited} gif_to_video=${totalReplaced} unchanged=${totalSkipped} failed=${totalFailed}`);
 }
 
 const isMain =

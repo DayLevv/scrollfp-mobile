@@ -1,10 +1,15 @@
-name: Backfill Edit Channel (One-Shot)
+name: Backfill Edit & Convert GIFs (IF + FK + SR)
 
 on:
   workflow_dispatch:
     inputs:
       fetch_stats:
-        description: "Ambil Rating & Likes terbaru langsung dari idolfap.com"
+        description: "Ambil Rating & Likes terbaru langsung dari idolfap & idolfake"
+        required: false
+        type: boolean
+        default: true
+      replace_gifs:
+        description: "Ubah 16 pesan GIF lama menjadi VIDEO asli di tempat (ffmpeg)"
         required: false
         type: boolean
         default: true
@@ -15,7 +20,7 @@ permissions:
 jobs:
   edit:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -25,14 +30,25 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Edit all 31 posts in IdolFap Feed
+      - name: Ensure ffmpeg (convert GIF -> VIDEO)
+        run: |
+          if ! command -v ffmpeg >/dev/null 2>&1 || ! command -v ffprobe >/dev/null 2>&1; then
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends ffmpeg
+          fi
+
+      - name: Update captions & convert GIFs in IF, FK, and SR
         env:
           TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
           IDOLFAP_COOKIE: ${{ secrets.IDOLFAP_COOKIE }}
+          IDOLFAKE_COOKIE: ${{ secrets.IDOLFAKE_COOKIE }}
           FETCH_STATS: ${{ github.event.inputs.fetch_stats || 'true' }}
+          REPLACE_GIFS: ${{ github.event.inputs.replace_gifs || 'true' }}
         run: |
-          ARGS="--export notifier/backfill-idolfap.json --chat-id -1005632461579"
+          ARGS="--export notifier/backfill-all.json"
           if [ "$FETCH_STATS" = "true" ]; then
             ARGS="$ARGS --fetch-stats"
+          fi
+          if [ "$REPLACE_GIFS" = "true" ]; then
+            ARGS="$ARGS --replace-gifs"
           fi
           node notifier/backfill-edit.mjs $ARGS
