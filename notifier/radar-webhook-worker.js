@@ -148,15 +148,17 @@ async function isAuthorized(token, targetChatId, controlChatId, msg) {
   return false;
 }
 
-async function dispatchWorkflow(env) {
+async function dispatchWorkflow(env, inputs = {}) {
   if (!env.GH_TOKEN || !env.GH_REPO) return { ok: false, status: 0, error: "GH_TOKEN/GH_REPO belum diset" };
   const wfFile = env.GH_WORKFLOW || "post-notifier.yml";
   const ref = env.GH_REF || "main";
   try {
+    const payload = { ref };
+    if (inputs && Object.keys(inputs).length > 0) payload.inputs = inputs;
     const res = await fetch(`${GH_API_BASE}/repos/${env.GH_REPO}/actions/workflows/${wfFile}/dispatches`, {
       method: "POST",
       headers: ghHeaders(env),
-      body: JSON.stringify({ ref }),
+      body: JSON.stringify(payload),
     });
     if (res.ok || res.status === 204) return { ok: true, status: res.status };
     const txt = await res.text().catch(() => "");
@@ -337,9 +339,9 @@ export default {
         reply = "Gunakan: <code>/unpublic off</code> (sembunyikan) atau <code>/unpublic on</code> (tampilkan)";
       }
     } else if (cmd === "check" || cmd === "sync") {
-      const r = await dispatchWorkflow(env);
+      const r = await dispatchWorkflow(env, { report_chat_id: String(replyChatId) });
       reply = r.ok
-        ? "🔄 Pengecekan manual dimulai di GitHub Actions! Postingan baru (jika ada) akan masuk ±30–60 detik."
+        ? "🔄 Mengecek <code>idolfap.com</code> &amp; <code>idolfake.org</code>... Hasilnya (ada / tidak ada post baru) akan masuk ±30–60 detik."
         : `⚠️ Gagal memicu workflow (HTTP ${r.status || "?"}). Pastikan izin <code>GH_TOKEN</code> sudah mencakup <b>Actions: Read and write</b>.`;
     } else if (cmd === "status") {
       const [prefs, state] = await Promise.all([loadPrefs(env), loadNotifierState(env)]);
