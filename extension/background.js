@@ -14,7 +14,7 @@ const DEFAULT_SETTINGS = {
 };
 
 const EXT_NAME = "ScrollFp Bridge";
-const EXT_VERSION = "3.3";
+const EXT_VERSION = "3.4";
 const MEDIA_URL_RE = /\.(?:m3u8|mp4|webm|m4v|mpd)(?:[?#]|$)/i;
 const IGNORE_SEG_RE = /\.(?:ts|m4s|vtt|srt|jpg|jpeg|png|webp|gif|svg|woff2?|css|js)(?:[?#]|$)/i;
 function replaceIdDeep(val, postId) {

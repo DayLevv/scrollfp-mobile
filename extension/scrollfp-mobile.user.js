@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         ScrollFp Mobile Feed Viewer
 // @namespace    https://scrollfp.local/
-// @version      3.3
+// @version      3.4
 // @updateURL    https://raw.githubusercontent.com/DayLevv/scrollfp-mobile/main/extension/scrollfp-mobile.meta.js
 // @downloadURL  https://raw.githubusercontent.com/DayLevv/scrollfp-mobile/main/extension/scrollfp-mobile.user.js
 // @description  Vertical infinite-scroll feed viewer + auto-like + Telegram sync untuk browser HP (Tampermonkey / Violentmonkey / Userscripts iOS).
@@ -2323,6 +2323,22 @@
   const BUILTIN_LIKE_TEMPLATES = {
     "idolfap.com": {
       urlTemplate: "https://idolfap.com/api/",
+      method: "POST",
+      bodyType: "form",
+      bodyTemplate: {
+        id: "{id}",
+        action: "like",
+        json: "true",
+      },
+      contentType: "application/x-www-form-urlencoded; charset=UTF-8",
+      headers: {
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      csrfHeaderName: null,
+      builtin: true,
+    },
+    "idolfake.org": {
+      urlTemplate: "https://idolfake.org/api/",
       method: "POST",
       bodyType: "form",
       bodyTemplate: {

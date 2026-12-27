@@ -1161,6 +1161,22 @@
       csrfHeaderName: null,
       builtin: true,
     },
+    "idolfake.org": {
+      urlTemplate: "https://idolfake.org/api/",
+      method: "POST",
+      bodyType: "form",
+      bodyTemplate: {
+        id: "{id}",
+        action: "like",
+        json: "true",
+      },
+      contentType: "application/x-www-form-urlencoded; charset=UTF-8",
+      headers: {
+        "X-Requested-With": "XMLHttpRequest",
+      },
+      csrfHeaderName: null,
+      builtin: true,
+    },
   };
 
   function getBuiltinLikeTemplate(hostname) {

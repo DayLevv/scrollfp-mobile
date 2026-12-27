@@ -42,7 +42,7 @@ const viewerCode = fs.readFileSync(viewerPath, "utf8");
 const userscript = `// ==UserScript==
 // @name         ScrollFp Mobile Feed Viewer
 // @namespace    https://scrollfp.local/
-// @version      3.3${updateHeaderLines}
+// @version      3.4${updateHeaderLines}
 // @description  Vertical infinite-scroll feed viewer + auto-like + Telegram sync untuk browser HP (Tampermonkey / Violentmonkey / Userscripts iOS).
 // @match        *://*/*
 // @run-at       document-idle
