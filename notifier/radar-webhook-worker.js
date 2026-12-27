@@ -146,6 +146,24 @@ async function isAuthorized(token, targetChatId, controlChatId, msg) {
   return false;
 }
 
+async function dispatchWorkflow(env) {
+  if (!env.GH_TOKEN || !env.GH_REPO) return { ok: false, status: 0, error: "GH_TOKEN/GH_REPO belum diset" };
+  const wfFile = env.GH_WORKFLOW || "post-notifier.yml";
+  const ref = env.GH_REF || "main";
+  try {
+    const res = await fetch(`${GH_API_BASE}/repos/${env.GH_REPO}/actions/workflows/${wfFile}/dispatches`, {
+      method: "POST",
+      headers: ghHeaders(env),
+      body: JSON.stringify({ ref }),
+    });
+    if (res.ok || res.status === 204) return { ok: true, status: res.status };
+    const txt = await res.text().catch(() => "");
+    return { ok: false, status: res.status, error: txt.slice(0, 120) };
+  } catch (err) {
+    return { ok: false, status: 0, error: err.message };
+  }
+}
+
 function buildHelpText() {
   return [
     "<b>📡 Perintah Scroll Fap Radar</b>",
@@ -154,6 +172,7 @@ function buildHelpText() {
     "<code>/tags</code> — lihat mode &amp; watchlist",
     "<code>/mode all</code> — semua postingan",
     "<code>/mode filter</code> — hanya tag/idol",
+    "<code>/check</code> — paksa cek website sekarang",
     "<code>/status</code> — cek status site",
     "",
     "<i>⚡ Mode instan aktif (webhook).</i>",
@@ -294,6 +313,11 @@ export default {
       } else {
         reply = "Gunakan: <code>/mode all</code> atau <code>/mode filter</code>";
       }
+    } else if (cmd === "check" || cmd === "sync") {
+      const r = await dispatchWorkflow(env);
+      reply = r.ok
+        ? "🔄 Pengecekan manual dimulai di GitHub Actions! Postingan baru (jika ada) akan masuk ±30–60 detik."
+        : `⚠️ Gagal memicu workflow (HTTP ${r.status || "?"}). Pastikan izin <code>GH_TOKEN</code> sudah mencakup <b>Actions: Read and write</b>.`;
     } else if (cmd === "status") {
       const [prefs, state] = await Promise.all([loadPrefs(env), loadNotifierState(env)]);
       reply = buildStatusText(prefs, state);
@@ -310,5 +334,14 @@ export default {
 
     // Always return 200 so Telegram doesn't retry endlessly.
     return new Response("ok", { status: 200 });
+  },
+
+  // Cloudflare Cron Trigger: fires ON TIME (no GitHub cron delay/skip).
+  async scheduled(_event, env, ctx) {
+    ctx.waitUntil(
+      dispatchWorkflow(env).then((r) => {
+        if (!r.ok) console.error("scheduled dispatch failed:", r.status, r.error);
+      }),
+    );
   },
 };

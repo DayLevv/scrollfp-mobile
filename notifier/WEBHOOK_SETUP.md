@@ -7,6 +7,7 @@ Cukup **3 menit**, gratis 100%, tanpa kartu kredit, tanpa KV/database. **DM ke `
 2. Repository access: pilih **Only select repositories** → `DayLevv/scrollfp-mobile`.
 3. Permissions:
    - **Variables**: `Read and write` *(untuk simpan `RADAR_PREFS`)*
+   - **Actions**: `Read and write` *(untuk pemicu `/check` & Cron Trigger tepat waktu)*
    - **Contents**: `Read-only` *(untuk baca status dari branch `notifier-state`)*
 4. Klik **Generate token** dan simpan.
 
@@ -35,3 +36,9 @@ Invoke-RestMethod -Uri "https://api.telegram.org/botTOKEN_RADAR_MU/setWebhook" -
 ```
 
 Selesai! Coba kirim `/help` atau `/status` di **DM `@ScrollFapRadarBot`** — balasan langsung masuk **< 1 detik**!
+
+## 5. *(Opsional)* Pemicu Tepat Waktu via Cloudflare Cron Trigger
+Agar pengecekan tidak pernah telat karena antrean cron GitHub Actions:
+1. Di Worker **`scrollfap-radar-webhook`** → **Settings → Trigger Events → Cron Triggers → Add Cron Trigger**.
+2. Isi **`*/5 * * * *`** *(atau `*/10 * * * *` jika repo private agar hemat kuota 2.000 menit/bulan GitHub Actions; repo public unlimited)*.
+3. Simpan — kini Cloudflare yang memicu `post-notifier.yml` **tepat waktu** tiap jadwal, dan perintah **`/check`** di DM bisa memicu pengecekan manual kapan saja!
