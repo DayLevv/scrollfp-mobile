@@ -98,6 +98,16 @@ function humanizeTgError(status, description = "") {
   return desc ? `${desc} (HTTP ${status})` : `Telegram HTTP ${status}`;
 }
 
+function classifyAlertCategory(key, title, detail) {
+  const hay = `${key} ${title} ${detail}`.toLowerCase();
+  if (/cloudflare|challenge|__cf_chl/.test(hay)) return "🧱 CLOUDFLARE CHALLENGE";
+  if (/token|401|404|revoked|unauthorized/.test(hay)) return "🔑 TOKEN BOT BERMASALAH";
+  if (/0 post|struktur html|html berubah|cookie/.test(hay)) return "🧩 STRUKTUR HTML / COOKIE";
+  if (/fatal/.test(hay)) return "💥 FATAL ERROR";
+  if (/http 5|fetch gagal|timeout|econn|enotfound/.test(hay)) return "🌐 SERVER / KONEKSI ERROR";
+  return "⚠️ ERROR SISTEM";
+}
+
 async function sendAlert(alertBot, state, key, title, detail, cooldownMs, cooldownHours) {
   if (!alertBot) return false;
   if (!state.alertCooldowns || typeof state.alertCooldowns !== "object") state.alertCooldowns = {};
@@ -107,11 +117,14 @@ async function sendAlert(alertBot, state, key, title, detail, cooldownMs, cooldo
     console.log(`[alert-throttled] ${key}`);
     return false;
   }
+  const category = classifyAlertCategory(key, title, detail);
   const text = [
-    `🚨 <b>Scroll Fap Alert — ${escapeHtml(title)}</b>`,
-    escapeHtml(detail),
+    `🚨 <b>Scroll Fap Alert</b>`,
+    `<b>${category}</b>  ·  <code>${escapeHtml(title)}</code>`,
     "",
-    `<i>Peringatan sejenis dibatasi tiap ${cooldownHours} jam.</i>`,
+    `<blockquote>${escapeHtml(detail)}</blockquote>`,
+    "",
+    `<i>🕒 ${escapeHtml(formatWibTime(new Date(now)))} · cooldown ${cooldownHours} jam</i>`,
   ].join("\n");
   try {
     const r = await tgCall(alertBot.baseApi, "sendMessage", {
@@ -596,6 +609,103 @@ export function parseListingHtml(html, pageUrl) {
   return posts;
 }
 
+export function extractVideoUrlFromHtml(html, detailUrl) {
+  const rawHtml = String(html || "");
+  const unescaped = rawHtml.replace(/\\\//g, "/").replace(/&amp;/g, "&");
+  const isMedia = (u) => /\.(?:mp4|webm|m4v|m3u8)(?:[?#]|$)/i.test(u) && !/preview|thumb|sprite/i.test(u);
+
+  // 1. <video> / <source> tags inside post media
+  const tagRe = /<(?:video|source)\b[^>]*>/gi;
+  let m;
+  while ((m = tagRe.exec(rawHtml)) !== null) {
+    const tag = m[0];
+    for (const attr of ["src", "data-src", "data-video-src"]) {
+      const abs = toAbs(getAttr(tag, attr), detailUrl);
+      if (abs && isMedia(abs)) return abs;
+    }
+  }
+
+  // 2. OpenGraph / Twitter video meta
+  for (const prop of ["og:video", "og:video:url", "og:video:secure_url", "twitter:player:stream"]) {
+    const abs = toAbs(extractMetaContent(rawHtml, prop), detailUrl);
+    if (abs && isMedia(abs)) return abs;
+  }
+
+  // 3. Fallback scan for direct media URLs in scripts/HTML
+  const urlRe = /(?:https?:)?\/\/[^"'\s<>\\]+\.(?:mp4|webm|m4v|m3u8)(?:\?[^"'\s<>\\]*)?|\/[^"'\s<>\\]+\.(?:mp4|webm|m4v|m3u8)(?:\?[^"'\s<>\\]*)?/gi;
+  while ((m = urlRe.exec(unescaped)) !== null) {
+    const abs = toAbs(m[0], detailUrl);
+    if (abs && isMedia(abs)) return abs;
+  }
+  return "";
+}
+
+export function extractGalleryUrlsFromHtml(html, detailUrl, expectedCount = 0) {
+  const rawHtml = String(html || "");
+  const unescaped = rawHtml.replace(/\\\//g, "/").replace(/&amp;/g, "&");
+  const seen = new Set();
+  const urls = [];
+  const isNoise = (u) => /\/thumb\/|avatar|emoji|icon|sprite|logo|pixel|spacer|1x1|blank\.|placeholder|loading\.gif/i.test(u);
+  const add = (raw) => {
+    const abs = toAbs(raw, detailUrl);
+    if (!abs || seen.has(abs) || isNoise(abs)) return;
+    seen.add(abs);
+    urls.push(abs);
+  };
+
+  // 1. Scoped post media containers
+  const scopeChunks = [];
+  const containerRe =
+    /<(?:div|section|figure|ul|article)[^>]*class=["'][^"']*(?:post-media-item|post-media|post-gallery|swiper-slide|carousel-item|slider-item)[^"']*["'][^>]*>([\s\S]*?)<\/(?:div|section|figure|ul|article)>/gi;
+  let cm;
+  while ((cm = containerRe.exec(rawHtml)) !== null) {
+    scopeChunks.push(cm[1]);
+  }
+  for (const chunk of scopeChunks) {
+    const aRe = /<a\b[^>]*>/gi;
+    let am;
+    while ((am = aRe.exec(chunk)) !== null) {
+      const href = getAttr(am[0], "href");
+      if (/\.(?:jpg|jpeg|png|webp|gif|avif)(?:[?#]|$)/i.test(href)) add(href);
+    }
+    const iRe = /<img\b[^>]*>/gi;
+    let im;
+    while ((im = iRe.exec(chunk)) !== null) {
+      const tag = im[0];
+      for (const attr of ["data-full-url", "data-full", "data-big", "data-image", "data-original", "data-src", "data-lazy-src", "data-href", "src"]) {
+        const val = getAttr(tag, attr);
+        if (val && !/\/thumb\//i.test(val)) add(val);
+      }
+      const ss = getAttr(tag, "data-srcset") || getAttr(tag, "srcset");
+      if (ss) {
+        const first = ss.split(",")[0]?.trim().split(/\s+/)[0];
+        if (first && !/\/thumb\//i.test(first)) add(first);
+      }
+    }
+  }
+
+  // 2. Full-res /files/src/... scan if scoped empty or shorter than expectedCount
+  if (urls.length === 0 || (expectedCount > 1 && urls.length < expectedCount)) {
+    const srcRe =
+      /(?:https?:)?\/\/[^"'\s<>\\]+\/files\/src\/[^"'\s<>\\]+\.(?:jpg|jpeg|png|webp|gif|avif)(?:\?[^"'\s<>\\]*)?|\/files\/src\/[^"'\s<>\\]+\.(?:jpg|jpeg|png|webp|gif|avif)(?:\?[^"'\s<>\\]*)?/gi;
+    let sm;
+    while ((sm = srcRe.exec(unescaped)) !== null) add(sm[0]);
+  }
+
+  // 3. <noscript> fallback
+  if (urls.length === 0 || (expectedCount > 1 && urls.length < expectedCount)) {
+    const nsRe = /<noscript\b[^>]*>([\s\S]*?)<\/noscript>/gi;
+    let nm;
+    while ((nm = nsRe.exec(rawHtml)) !== null) {
+      const imgRe = /(?:src|data-src)\s*=\s*["']([^"']+\.(?:jpg|jpeg|png|webp|gif|avif)(?:\?[^"']*)?)["']/gi;
+      let im;
+      while ((im = imgRe.exec(nm[1])) !== null) add(im[1]);
+    }
+  }
+
+  return urls;
+}
+
 export function enrichPostFromDetail(post, detailHtml, detailUrl, httpStatus = 200) {
   const updated = { ...post };
   const detailTags = extractTagsFromHtml(detailHtml, detailUrl, true);
@@ -621,8 +731,27 @@ export function enrichPostFromDetail(post, detailHtml, detailUrl, httpStatus = 2
     updated.status_reason = detailStatus.reason || updated.status_reason;
   }
 
-  if (/<video\b/i.test(detailHtml) && updated.media_kind !== "gallery") {
-    updated.media_kind = "video";
+  // Extract real media URLs (video & full-res gallery images)
+  const videoUrl = extractVideoUrlFromHtml(detailHtml, detailUrl);
+  const galleryUrls = extractGalleryUrlsFromHtml(detailHtml, detailUrl, Number(updated.media_count) || 0);
+  if (galleryUrls.length > 0) {
+    updated.image_urls = galleryUrls;
+  }
+  if (updated.media_kind === "gallery") {
+    if (galleryUrls.length > 0) {
+      updated.media_count = Math.max(Number(updated.media_count) || 1, galleryUrls.length);
+    } else if (videoUrl) {
+      updated.media_kind = "video";
+      updated.video_url = videoUrl;
+    }
+  } else {
+    if (videoUrl) {
+      updated.video_url = videoUrl;
+      updated.media_kind = "video";
+    } else if (galleryUrls.length > 0) {
+      updated.media_kind = "gallery";
+      updated.media_count = Math.max(Number(updated.media_count) || 1, galleryUrls.length);
+    }
   }
   return updated;
 }
@@ -669,28 +798,34 @@ function formatWibTime(date = new Date()) {
         year: "numeric",
         hour: "2-digit",
         minute: "2-digit",
+        second: "2-digit",
         hour12: false,
       })
         .format(date)
         .replace(/\./g, ":") + " WIB"
     );
   } catch {
-    return date.toISOString().slice(0, 16).replace("T", " ") + " UTC";
+    return date.toISOString().slice(0, 19).replace("T", " ") + " UTC";
   }
 }
 
-export function buildPostMessage(post, matchedTags = [], { maxTags = 12, includeLink = false, now = new Date() } = {}) {
+export function buildPostMessage(
+  post,
+  matchedTags = [],
+  { maxTags = 12, includeLink = false, extraNote = "", now = new Date() } = {},
+) {
   const meta = STATUS_META[post.status] || STATUS_META.public;
-  const count = Number(post.media_count || 1);
+  const imgCount = Array.isArray(post.image_urls) ? post.image_urls.length : 0;
+  const count = Math.max(Number(post.media_count || 1), imgCount);
   const isGallery = post.media_kind === "gallery";
   const kindEmoji = isGallery ? "🖼" : "🎬";
-  const kindLabel = isGallery
+  const kindBadge = isGallery
     ? count > 1
-      ? `${count} Foto`
-      : "Galeri"
+      ? `FOTO (${count})`
+      : "FOTO"
     : count > 1
-      ? `${count} Video`
-      : "Video";
+      ? `VIDEO (${count})`
+      : "VIDEO";
 
   const rawTags = Array.isArray(post.tags) ? post.tags : [];
   const creators = rawTags
@@ -706,15 +841,25 @@ export function buildPostMessage(post, matchedTags = [], { maxTags = 12, include
     .filter(Boolean);
 
   const lines = [
-    `${kindEmoji} <b>${escapeHtml(post.title || post.id)}</b>`,
+    `${kindEmoji} <b>[${escapeHtml(kindBadge)}]</b>  <b>${escapeHtml(post.title || post.id)}</b>`,
     "",
-    `${meta.emoji} <b>${escapeHtml(meta.label)}</b>  ·  ${escapeHtml(kindLabel)}  ·  <code>${escapeHtml(post.host)}</code>`,
   ];
 
-  const metaBits = [];
-  if (creators.length > 0) metaBits.push(`👤 <b>${creators.slice(0, 2).join(", ")}</b>`);
-  metaBits.push(`ID <code>${escapeHtml(post.id)}</code>`);
-  lines.push(metaBits.join("  ·  "));
+  if (post.status && post.status !== "public") {
+    const reasonText = post.status_reason ? ` — ${escapeHtml(post.status_reason)}` : "";
+    lines.push(
+      `<blockquote>${meta.emoji} <b>${escapeHtml(meta.label)}</b>${reasonText}</blockquote>`,
+      `🌐 <code>${escapeHtml(post.host)}</code>  ·  ID <code>${escapeHtml(post.id)}</code>`,
+    );
+  } else {
+    lines.push(
+      `${meta.emoji} <b>${escapeHtml(meta.label)}</b>  ·  <code>${escapeHtml(post.host)}</code>  ·  ID <code>${escapeHtml(post.id)}</code>`,
+    );
+  }
+
+  if (creators.length > 0) {
+    lines.push(`👤 <b>${creators.slice(0, 2).join(", ")}</b>`);
+  }
 
   if (Array.isArray(matchedTags) && matchedTags.length > 0) {
     lines.push(`⭐ <b>Match:</b> <code>${escapeHtml(matchedTags.join(", "))}</code>`);
@@ -726,11 +871,11 @@ export function buildPostMessage(post, matchedTags = [], { maxTags = 12, include
     lines.push(`🏷 ${shown.join(" · ")}${extra > 0 ? ` <i>(+${extra})</i>` : ""}`);
   }
 
-  if (post.status_reason && post.status !== "public") {
-    lines.push(`<i>${escapeHtml(post.status_reason)}</i>`);
+  if (extraNote) {
+    lines.push(`<i>⚠️ ${escapeHtml(extraNote)}</i>`);
   }
 
-  lines.push(`🕒 ${escapeHtml(formatWibTime(now))}`);
+  lines.push(`🕒 <code>${escapeHtml(formatWibTime(now))}</code>`);
 
   if (includeLink && post.detail_url) {
     lines.push("", `↗️ <a href="${escapeHtml(post.detail_url)}">Buka Postingan</a>`);
@@ -817,51 +962,169 @@ async function tgSendForm(baseApi, method, formData, attempt = 0) {
   return { ok: res.ok && data.ok !== false, status: res.status, data };
 }
 
+async function downloadMediaBuffer(url, referer, cookie, maxBytes) {
+  const res = await fetch(url, {
+    headers: {
+      "User-Agent": DEFAULT_UA,
+      Referer: referer,
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+  });
+  if (!res.ok) return { ok: false, status: res.status };
+  const cl = Number(res.headers.get("content-length") || 0);
+  if (cl > maxBytes) return { ok: false, tooLarge: true };
+  const buf = await res.arrayBuffer();
+  if (!buf || buf.byteLength === 0) return { ok: false };
+  if (buf.byteLength > maxBytes) return { ok: false, tooLarge: true };
+  return { ok: true, buf, contentType: res.headers.get("content-type") || "" };
+}
+
 async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie = "") {
   const hasButton = /^https?:\/\//i.test(post.detail_url || "");
   const replyMarkup = hasButton
     ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
     : undefined;
-  const caption = buildPostCaptionSafe(post, matchedTags, { includeLink: !hasButton });
-  const text = buildPostMessage(post, matchedTags, { includeLink: !hasButton });
-  const thumb = post.thumbnail_url || "";
+  const referer = post.detail_url || `https://${post.host}/`;
+  const videoUrl = String(post.video_url || "").trim();
+  const imageUrls = Array.isArray(post.image_urls)
+    ? post.image_urls.filter((u) => /^https?:\/\//i.test(u))
+    : [];
+  let extraNote = "";
 
-  if (/^https?:\/\//i.test(thumb)) {
-    const direct = await tgCall(baseApi, "sendPhoto", {
-      chat_id: chatId,
-      photo: thumb,
-      caption,
-      parse_mode: "HTML",
-      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-    });
-    if (direct.ok) return { ok: true, mode: "photo_url" };
-
-    // Fallback: download image with Referer + Cookie and upload binary.
-    try {
-      const imgRes = await fetch(thumb, {
-        headers: {
-          "User-Agent": DEFAULT_UA,
-          Referer: post.detail_url || `https://${post.host}/`,
-          ...(cookie ? { Cookie: cookie } : {}),
-        },
+  // 1. REAL VIDEO (sendVideo via URL, then binary upload up to 49 MB)
+  if (post.media_kind !== "gallery" && /^https?:\/\//i.test(videoUrl)) {
+    const isHls = /\.m3u8(?:[?#]|$)/i.test(videoUrl);
+    if (isHls) {
+      extraNote = "Format HLS (.m3u8) — tonton lewat tombol di bawah";
+    } else {
+      const caption = buildPostCaptionSafe(post, matchedTags, { includeLink: !hasButton });
+      const direct = await tgCall(baseApi, "sendVideo", {
+        chat_id: chatId,
+        video: videoUrl,
+        caption,
+        parse_mode: "HTML",
+        supports_streaming: true,
+        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
       });
-      if (imgRes.ok) {
-        const buf = await imgRes.arrayBuffer();
-        if (buf.byteLength > 0 && buf.byteLength < 9 * 1024 * 1024) {
-          const ct = imgRes.headers.get("content-type") || "image/jpeg";
-          const ext = ct.includes("png") ? "png" : ct.includes("webp") ? "webp" : "jpg";
+      if (direct.ok) return { ok: true, mode: "video_url" };
+
+      try {
+        const dl = await downloadMediaBuffer(videoUrl, referer, cookie, 49 * 1024 * 1024);
+        if (dl.tooLarge) {
+          extraNote = "Video >50MB (batas Telegram Bot) — tonton lewat tombol di bawah";
+        } else if (dl.ok) {
+          const ct = dl.contentType || "video/mp4";
+          const ext = ct.includes("webm") ? "webm" : "mp4";
           const fd = new FormData();
           fd.append("chat_id", chatId);
           fd.append("caption", caption);
           fd.append("parse_mode", "HTML");
+          fd.append("supports_streaming", "true");
           if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
-          fd.append("photo", new Blob([buf], { type: ct }), `${post.id}.${ext}`);
-          const up = await tgSendForm(baseApi, "sendPhoto", fd);
-          if (up.ok) return { ok: true, mode: "photo_upload" };
+          fd.append("video", new Blob([dl.buf], { type: ct }), `${post.id}.${ext}`);
+          const up = await tgSendForm(baseApi, "sendVideo", fd);
+          if (up.ok) return { ok: true, mode: "video_upload" };
+        }
+      } catch {
+        extraNote = "Video gagal diunggah — tonton lewat tombol di bawah";
+      }
+    }
+  }
+
+  // 2. FULL GALLERY / MULTI-PHOTO ALBUM (per 10 foto via sendMediaGroup)
+  if (imageUrls.length >= 2) {
+    const albumCaption = buildPostCaptionSafe(post, matchedTags, { includeLink: true, extraNote });
+    let sentTotal = 0;
+    for (let i = 0; i < imageUrls.length; i += 10) {
+      const chunk = imageUrls.slice(i, i + 10);
+      if (chunk.length >= 2) {
+        const mediaItems = chunk.map((u, idx) => ({
+          type: "photo",
+          media: u,
+          ...(i === 0 && idx === 0 ? { caption: albumCaption, parse_mode: "HTML" } : {}),
+        }));
+        const directGroup = await tgCall(baseApi, "sendMediaGroup", {
+          chat_id: chatId,
+          media: mediaItems,
+        });
+        if (directGroup.ok) {
+          sentTotal += chunk.length;
+          if (i + 10 < imageUrls.length) await sleep(1200);
+          continue;
+        }
+        // Fallback: download each photo in chunk and upload via FormData attach://
+        try {
+          const fd = new FormData();
+          const attachItems = [];
+          let added = 0;
+          for (let idx = 0; idx < chunk.length; idx++) {
+            const dl = await downloadMediaBuffer(chunk[idx], referer, cookie, 9 * 1024 * 1024);
+            if (!dl.ok) continue;
+            const field = `photo${idx}`;
+            const ct = dl.contentType || "image/jpeg";
+            const ext = ct.includes("png") ? "png" : ct.includes("webp") ? "webp" : "jpg";
+            fd.append(field, new Blob([dl.buf], { type: ct }), `${post.id}_${i + idx}.${ext}`);
+            attachItems.push({
+              type: "photo",
+              media: `attach://${field}`,
+              ...(i === 0 && added === 0 ? { caption: albumCaption, parse_mode: "HTML" } : {}),
+            });
+            added++;
+          }
+          if (attachItems.length >= 2) {
+            fd.append("chat_id", chatId);
+            fd.append("media", JSON.stringify(attachItems));
+            const upGroup = await tgSendForm(baseApi, "sendMediaGroup", fd);
+            if (upGroup.ok) {
+              sentTotal += attachItems.length;
+              if (i + 10 < imageUrls.length) await sleep(1200);
+              continue;
+            }
+          }
+        } catch {
+          // fall through to single photo fallback
         }
       }
+    }
+    if (sentTotal > 0) return { ok: true, mode: `album:${sentTotal}` };
+  }
+
+  // 3. SINGLE FULL-RES PHOTO (or thumbnail fallback for HLS / >50MB / locked)
+  const caption = buildPostCaptionSafe(post, matchedTags, { includeLink: !hasButton, extraNote });
+  const text = buildPostMessage(post, matchedTags, { includeLink: !hasButton, extraNote });
+  const photoCandidates = [];
+  if (imageUrls[0]) photoCandidates.push(imageUrls[0]);
+  if (post.thumbnail_url && !photoCandidates.includes(post.thumbnail_url)) {
+    photoCandidates.push(post.thumbnail_url);
+  }
+
+  for (const photoUrl of photoCandidates) {
+    if (!/^https?:\/\//i.test(photoUrl)) continue;
+    const direct = await tgCall(baseApi, "sendPhoto", {
+      chat_id: chatId,
+      photo: photoUrl,
+      caption,
+      parse_mode: "HTML",
+      ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+    });
+    if (direct.ok) return { ok: true, mode: photoUrl === imageUrls[0] ? "photo_full_url" : "photo_url" };
+
+    try {
+      const dl = await downloadMediaBuffer(photoUrl, referer, cookie, 9 * 1024 * 1024);
+      if (dl.ok) {
+        const ct = dl.contentType || "image/jpeg";
+        const ext = ct.includes("png") ? "png" : ct.includes("webp") ? "webp" : "jpg";
+        const fd = new FormData();
+        fd.append("chat_id", chatId);
+        fd.append("caption", caption);
+        fd.append("parse_mode", "HTML");
+        if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
+        fd.append("photo", new Blob([dl.buf], { type: ct }), `${post.id}.${ext}`);
+        const up = await tgSendForm(baseApi, "sendPhoto", fd);
+        if (up.ok) return { ok: true, mode: "photo_upload" };
+      }
     } catch {
-      // fall through to text message
+      // try next candidate
     }
   }
 
@@ -960,8 +1223,9 @@ async function processTelegramCommands(radarBot, alertBot, config, state, cooldo
 
   let maxUpdateId = offset - 1;
   const targetChat = String(chatId);
+  const controlChatId = String(process.env.TG_CONTROL_CHAT_ID || "").trim().replace(/\s+/g, "");
   const adminChatIds = new Set(
-    [process.env.TG_ADMIN_USER_ID, process.env.TG_CHAT_ID]
+    [controlChatId, process.env.TG_ADMIN_USER_ID, process.env.TG_CHAT_ID]
       .map((s) => String(s || "").trim())
       .filter(Boolean),
   );
@@ -1040,7 +1304,7 @@ async function processTelegramCommands(radarBot, alertBot, config, state, cooldo
         "<code>/mode filter</code> — hanya tag/idol",
         "<code>/status</code> — cek status site",
         "",
-        "<i>⏱ Diproses otomatis tiap jadwal cek (~10 menit).</i>",
+        "<i>⏱ Diproses otomatis tiap jadwal cek (~5 menit, bisa telat di GitHub Actions).</i>",
       ].join("\n");
     }
 
@@ -1078,6 +1342,22 @@ async function run() {
   if (!state.alertCooldowns || typeof state.alertCooldowns !== "object") state.alertCooldowns = {};
   if (!Array.isArray(state.watchlist)) state.watchlist = Array.isArray(config.watchlist) ? [...config.watchlist] : [];
   if (!state.mode) state.mode = config.mode || "all";
+
+  // Live prefs override from GitHub Repo Variable RADAR_PREFS (updated instantly by Cloudflare Worker webhook).
+  if (process.env.RADAR_PREFS) {
+    try {
+      const extPrefs = JSON.parse(process.env.RADAR_PREFS);
+      if (extPrefs && typeof extPrefs === "object") {
+        if (extPrefs.mode === "filter" || extPrefs.mode === "all") state.mode = extPrefs.mode;
+        if (Array.isArray(extPrefs.watchlist)) {
+          state.watchlist = extPrefs.watchlist.map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+        }
+        console.log(`[prefs] Loaded RADAR_PREFS: mode=${state.mode}, watchlist=${state.watchlist.length}`);
+      }
+    } catch (err) {
+      console.warn("[warn] RADAR_PREFS JSON tidak valid:", err.message);
+    }
+  }
 
   // 3 bot roles:
   // - Scroll Fap (TG_BOT_TOKEN / TG_CHAT_ID): liked & saved posts (optional health check here)
@@ -1337,7 +1617,7 @@ async function run() {
       chat_id: radarBot.chatId,
       text: [
         `📡 <b>Scroll Fap Radar aktif!</b>`,
-        `Site: <b>${escapeHtml(baselineInitHosts.join(", "))}</b> · cek tiap ~10 menit`,
+        `Site: <b>${escapeHtml(baselineInitHosts.join(", "))}</b> · cek tiap ~5 menit`,
         `Mode: <b>${state.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan"}</b>`,
         "",
         `<i>Kirim <code>/help</code> di bot/channel ini (dibalas pada jadwal cek berikutnya).</i>`,

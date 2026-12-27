@@ -2,7 +2,7 @@ name: Scroll Fap Radar & Alert (idolfap & idolfake)
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
+    - cron: "*/5 * * * *"
   workflow_dispatch:
     inputs:
       send_latest:
@@ -55,6 +55,7 @@ jobs:
         env:
           TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
           TG_RADAR_CHAT_ID: ${{ secrets.TG_RADAR_CHAT_ID }}
+          TG_CONTROL_CHAT_ID: ${{ secrets.TG_CONTROL_CHAT_ID }}
           TG_ALERT_BOT_TOKEN: ${{ secrets.TG_ALERT_BOT_TOKEN }}
           TG_ALERT_CHAT_ID: ${{ secrets.TG_ALERT_CHAT_ID }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
@@ -64,6 +65,8 @@ jobs:
           SEND_LATEST: ${{ github.event.inputs.send_latest || 'false' }}
           SYNC_HOMEPAGE: ${{ github.event.inputs.sync_homepage || 'false' }}
           TEST_ALERT: ${{ github.event.inputs.test_alert || 'false' }}
+          RADAR_PREFS: ${{ vars.RADAR_PREFS }}
+          TG_COMMANDS: ${{ vars.TG_COMMANDS || 'true' }}
         run: node repo/notifier/check-posts.mjs --config repo/notifier/config.json --state state/state.json
 
       - name: Save state to notifier-state branch
