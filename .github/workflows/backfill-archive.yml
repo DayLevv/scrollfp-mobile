@@ -27,6 +27,11 @@ on:
         required: true
         type: string
         default: "60"
+      reset_channel:
+        description: "Ulang dari nol khusus channel Old Media (abaikan riwayat sebelumnya)"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -75,6 +80,7 @@ jobs:
           PAGE_FROM: ${{ github.event.inputs.page_from || '2' }}
           PAGE_TO: ${{ github.event.inputs.page_to || '5' }}
           MAX_POSTS: ${{ github.event.inputs.max_posts || '60' }}
+          RESET_CHANNEL: ${{ github.event.inputs.reset_channel || 'false' }}
         run: node repo/notifier/backfill-archive.mjs --config repo/notifier/config.json --state state/state.json
 
       - name: Save state to notifier-state branch

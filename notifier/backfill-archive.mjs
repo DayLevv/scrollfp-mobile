@@ -35,6 +35,7 @@ function parseArgs(argv) {
     pageTo: Math.max(1, Number(process.env.PAGE_TO || 5) || 5),
     maxPosts: Math.max(1, Number(process.env.MAX_POSTS || 60) || 60),
     delayMs: Math.max(800, Number(process.env.DELAY_MS || 1500) || 1500),
+    resetChannel: process.env.RESET_CHANNEL === "true",
     dryRun: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -46,6 +47,7 @@ function parseArgs(argv) {
     else if (a === "--page-to" && argv[i + 1]) args.pageTo = Math.max(1, Number(argv[++i]) || 5);
     else if (a === "--max-posts" && argv[i + 1]) args.maxPosts = Math.max(1, Number(argv[++i]) || 60);
     else if (a === "--delay-ms" && argv[i + 1]) args.delayMs = Math.max(800, Number(argv[++i]) || 1500);
+    else if (a === "--reset-channel") args.resetChannel = true;
     else if (a === "--dry-run") args.dryRun = true;
   }
   if (args.pageTo < args.pageFrom) args.pageTo = args.pageFrom;
@@ -492,6 +494,10 @@ async function run() {
   };
 
   const chatKey = oldMediaChatId || "dry-run";
+  if (args.resetChannel) {
+    console.log(`[reset] Menghapus riwayat sentIds khusus Old Media (${chatKey})`);
+    state.sentIdsByChat[chatKey] = [];
+  }
   const sentList = Array.isArray(state.sentIdsByChat[chatKey]) ? state.sentIdsByChat[chatKey] : [];
   const sentSet = new Set(sentList);
 
