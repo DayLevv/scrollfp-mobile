@@ -55,6 +55,10 @@ jobs:
         env:
           TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
           TG_RADAR_CHAT_ID: ${{ secrets.TG_RADAR_CHAT_ID }}
+          TG_IDOLFAP_CHAT_ID: ${{ secrets.TG_IDOLFAP_CHAT_ID }}
+          TG_IDOLFAP_BOT_TOKEN: ${{ secrets.TG_IDOLFAP_BOT_TOKEN }}
+          TG_IDOLFAKE_CHAT_ID: ${{ secrets.TG_IDOLFAKE_CHAT_ID }}
+          TG_IDOLFAKE_BOT_TOKEN: ${{ secrets.TG_IDOLFAKE_BOT_TOKEN }}
           TG_CONTROL_CHAT_ID: ${{ secrets.TG_CONTROL_CHAT_ID }}
           TG_ALERT_BOT_TOKEN: ${{ secrets.TG_ALERT_BOT_TOKEN }}
           TG_ALERT_CHAT_ID: ${{ secrets.TG_ALERT_CHAT_ID }}

@@ -1436,6 +1436,11 @@ async function run() {
 
   for (const site of config.sites) {
     const host = site.host.toLowerCase();
+    const siteSlug = host.split(".")[0].replace(/[^a-z0-9]/gi, "").toUpperCase();
+    const siteChatId = String(process.env[`TG_${siteSlug}_CHAT_ID`] || "").trim().replace(/\s+/g, "");
+    const siteBotToken = String(process.env[`TG_${siteSlug}_BOT_TOKEN`] || "").trim();
+    const siteTargetBot =
+      buildTelegramApi(siteBotToken || radarBot?.token, siteChatId || radarBot?.chatId) || radarBot;
     const cookie = site.cookieEnv ? String(process.env[site.cookieEnv] || "").trim() : "";
     if (!state.sites[host]) {
       state.sites[host] = { initialized: false, seenIds: [], lastTopId: "", lastError: "", lastErrorAlertAt: 0 };
@@ -1526,9 +1531,9 @@ async function run() {
             // keep listing info
           }
         }
-        if (canSendTg && radarBot) {
+        if (canSendTg && siteTargetBot) {
           const matchedTags = matchWatchlist(sample, prefs.watchlist);
-          await sendPostNotification(radarBot.baseApi, radarBot.chatId, sample, matchedTags, cookie);
+          await sendPostNotification(siteTargetBot.baseApi, siteTargetBot.chatId, sample, matchedTags, cookie);
           console.log(`[test-sent] ${host}: #${sample.id}`);
         } else {
           console.log(`[dry-run latest] ${host}:\n${buildPostMessage(sample)}\n`);
@@ -1570,12 +1575,12 @@ async function run() {
         continue;
       }
 
-      if (canSendTg && radarBot) {
+      if (canSendTg && siteTargetBot) {
         try {
           if (sentCount > 0 && toProcess.length > 2) {
             await sleep(1200);
           }
-          const res = await sendPostNotification(radarBot.baseApi, radarBot.chatId, post, matchedTags, cookie);
+          const res = await sendPostNotification(siteTargetBot.baseApi, siteTargetBot.chatId, post, matchedTags, cookie);
           sentCount++;
           console.log(`[sent:${res.mode}] ${host} #${post.id} [${post.status}] ${post.title}`);
         } catch (err) {
