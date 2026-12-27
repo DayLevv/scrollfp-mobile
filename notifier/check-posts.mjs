@@ -498,28 +498,28 @@ export function extractStatsFromHtml(html) {
   let rating = "";
   let likes = "";
 
-  // 1. Explicit data attributes (highest precision)
-  const dr = raw.match(/\bdata-(?:rating|score)\s*=\s*["'](\d+(?:\.\d{1,2})?)["']/i);
+  // 1. Explicit data attributes (highest precision — exact site score, supports negative & >10)
+  const dr = raw.match(/\bdata-(?:rating|score)\s*=\s*["'](-?\d+(?:\.\d{1,2})?)["']/i);
   if (dr) rating = dr[1];
   const dl = raw.match(/\bdata-(?:likes?|like-count|favs?|fav-count|votes?|upvotes?)\s*=\s*["'](\d{1,7})["']/i);
   if (dl) likes = dl[1];
 
-  // 2. Rating / score elements (e.g. <span class="...rating...">9.29</span> or post-score/vote)
+  // 2. Rating / score elements (exact site value, e.g. 4.32, 18.75, -1.5 — no 0..10 cap!)
   if (!rating) {
     const rMatch = raw.match(
       /class=["'][^"']*\b(?:rating|score|vote-score|post-rating|post-score|rate|rating-value|post-votes-rating)\b[^"']*["'][^>]*>([\s\S]{0,80}?)<\/[a-z]+>/i,
     );
     if (rMatch) {
-      const txt = stripTags(rMatch[1]).match(/(\d+(?:\.\d{1,2})?)/);
-      if (txt && Number(txt[1]) >= 0 && Number(txt[1]) <= 10) rating = txt[1];
+      const txt = stripTags(rMatch[1]).match(/(-?\d+(?:\.\d{1,2})?)/);
+      if (txt && Number.isFinite(Number(txt[1])) && Math.abs(Number(txt[1])) < 100000) rating = txt[1];
     }
   }
-  // Fallback: idolfap-style vote bar decimal number (e.g. arrow-up + 9.29 / 6.1)
+  // Fallback: idolfap-style vote bar decimal number (e.g. arrow-up + 4.32 / 14.85 / -2.1)
   if (!rating) {
     const vMatch = raw.match(
-      /(?:vote|rate|up|arrow-up|icon-up|thumbs-up)[^>]*>[\s\S]{0,100}?(\d{1,2}\.\d{1,2})\b/i,
+      /(?:vote|rate|up|arrow-up|icon-up|thumbs-up)[^>]*>[\s\S]{0,100}?(-?\d{1,5}\.\d{1,2})\b/i,
     );
-    if (vMatch && Number(vMatch[1]) >= 0 && Number(vMatch[1]) <= 10) rating = vMatch[1];
+    if (vMatch && Number.isFinite(Number(vMatch[1]))) rating = vMatch[1];
   }
 
   // 3. Like / favorite / upvote count elements
@@ -1621,6 +1621,21 @@ async function run() {
   const totalSentByHost = {};
   const listingStatsByKey = new Map();
   if (!Array.isArray(state.pendingStatsUpdates)) state.pendingStatsUpdates = [];
+  if (!state.sentIdsByChat || typeof state.sentIdsByChat !== "object") state.sentIdsByChat = {};
+  const MAX_SENT_PER_CHAT = 600;
+  const hasSentToChat = (chatId, host, postId) => {
+    const arr = state.sentIdsByChat[String(chatId)];
+    return Array.isArray(arr) && arr.includes(`${host}:${postId}`);
+  };
+  const markSentToChat = (chatId, host, postId) => {
+    const k = String(chatId);
+    const val = `${host}:${postId}`;
+    const arr = Array.isArray(state.sentIdsByChat[k]) ? state.sentIdsByChat[k] : [];
+    if (arr.includes(val)) return;
+    arr.unshift(val);
+    if (arr.length > MAX_SENT_PER_CHAT) arr.length = MAX_SENT_PER_CHAT;
+    state.sentIdsByChat[k] = arr;
+  };
 
   if (canSendTg) {
     if (alertDedicated && !state.alertInitialized) {
@@ -1759,6 +1774,7 @@ async function run() {
           const postCache = {};
           for (const tgt of siteTargets) {
             await sendPostNotification(tgt.baseApi, tgt.chatId, sample, matchedTags, cookie, postCache);
+            markSentToChat(tgt.chatId, host, sample.id);
           }
           console.log(`[test-sent] ${host}: #${sample.id} (${siteTargets.length} channel)`);
         } else {
@@ -1772,10 +1788,12 @@ async function run() {
       siteState.initialized = true;
     }
 
-    const newPosts = args.syncHomepage ? uniquePosts : uniquePosts.filter((p) => !seenSet.has(p.id));
+    const newPosts = args.syncHomepage
+      ? uniquePosts.filter((p) => siteTargets.length === 0 || siteTargets.some((t) => !hasSentToChat(t.chatId, host, p.id)))
+      : uniquePosts.filter((p) => !seenSet.has(p.id));
     console.log(
       args.syncHomepage
-        ? `[sync-homepage] ${host}: mengirim semua ${newPosts.length} postingan di halaman utama`
+        ? `[sync-homepage] ${host}: ${newPosts.length} postingan belum ada di semua channel (dari ${uniquePosts.length} di halaman utama)`
         : `[diff] ${host}: ${newPosts.length} postingan baru`,
     );
 
@@ -1809,11 +1827,19 @@ async function run() {
           let lastMode = "";
           const postCache = {};
           const sentTargets = [];
-          for (let ti = 0; ti < siteTargets.length; ti++) {
+          const pendingTargets = args.syncHomepage
+            ? siteTargets.filter((t) => !hasSentToChat(t.chatId, host, post.id))
+            : siteTargets;
+          if (pendingTargets.length === 0) {
+            console.log(`[skip-dup] ${host} #${post.id} sudah ada di semua channel`);
+            continue;
+          }
+          for (let ti = 0; ti < pendingTargets.length; ti++) {
             if (ti > 0) await sleep(600);
-            const tgt = siteTargets[ti];
+            const tgt = pendingTargets[ti];
             const res = await sendPostNotification(tgt.baseApi, tgt.chatId, post, matchedTags, cookie, postCache);
             lastMode = res.mode;
+            markSentToChat(tgt.chatId, host, post.id);
             if (res.messageId) {
               sentTargets.push({
                 chatId: tgt.chatId,
