@@ -6,7 +6,9 @@
  */
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const DEFAULT_UA =
@@ -979,7 +981,106 @@ async function downloadMediaBuffer(url, referer, cookie, maxBytes) {
   return { ok: true, buf, contentType: res.headers.get("content-type") || "" };
 }
 
-async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie = "") {
+let _ffmpegAvailable = null;
+function hasFfmpeg() {
+  if (_ffmpegAvailable !== null) return _ffmpegAvailable;
+  try {
+    execFileSync("ffmpeg", ["-version"], { stdio: "ignore" });
+    execFileSync("ffprobe", ["-version"], { stdio: "ignore" });
+    _ffmpegAvailable = true;
+  } catch {
+    _ffmpegAvailable = false;
+  }
+  return _ffmpegAvailable;
+}
+
+/**
+ * Ensures Telegram treats short/silent videos as real VIDEO (never auto-converted to GIF/animation).
+ * Telegram converts any MP4 without an audio track into a GIF even when sent via sendVideo.
+ * Muxing a silent AAC track with `-c:v copy` takes ~0.1s with zero video quality loss.
+ */
+function ensureVideoAsRealVideo(buf, origExt = "mp4") {
+  if (!hasFfmpeg()) return { buf, ext: origExt, contentType: origExt === "webm" ? "video/webm" : "video/mp4", meta: {} };
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "sfp-vid-"));
+  const inFile = path.join(tmpDir, `in.${origExt}`);
+  const outFile = path.join(tmpDir, "out.mp4");
+  try {
+    fs.writeFileSync(inFile, Buffer.from(buf));
+    let hasAudio = false;
+    let width = 0;
+    let height = 0;
+    let duration = 0;
+    try {
+      const probe = execFileSync(
+        "ffprobe",
+        ["-v", "error", "-print_format", "json", "-show_streams", "-show_format", inFile],
+        { encoding: "utf8", timeout: 15000 },
+      );
+      const info = JSON.parse(probe || "{}");
+      const streams = Array.isArray(info.streams) ? info.streams : [];
+      hasAudio = streams.some((s) => s.codec_type === "audio");
+      const vs = streams.find((s) => s.codec_type === "video");
+      if (vs) {
+        width = Math.round(Number(vs.width || 0));
+        height = Math.round(Number(vs.height || 0));
+      }
+      duration = Math.ceil(Number(info.format?.duration || vs?.duration || 0));
+    } catch {
+      // fall through and try muxing
+    }
+
+    const meta = {};
+    if (width > 0) meta.width = width;
+    if (height > 0) meta.height = height;
+    if (duration > 0) meta.duration = duration;
+
+    // Already has audio & is mp4: no mux needed!
+    if (hasAudio && origExt === "mp4") {
+      return { buf, ext: "mp4", contentType: "video/mp4", meta, muxed: false };
+    }
+
+    // Mux silent AAC audio track (and remux webm -> mp4 if needed) so Telegram keeps it as a Video.
+    const args = ["-y", "-i", inFile];
+    if (!hasAudio) {
+      args.push("-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100");
+    }
+    args.push("-map", "0:v:0");
+    args.push("-map", hasAudio ? "0:a:0" : "1:a:0");
+    if (origExt === "mp4") {
+      args.push("-c:v", "copy");
+    } else {
+      args.push("-c:v", "libx264", "-preset", "veryfast", "-crf", "24", "-pix_fmt", "yuv420p");
+    }
+    args.push("-c:a", hasAudio ? "copy" : "aac", "-b:a", "64k", "-shortest", "-movflags", "+faststart", outFile);
+    execFileSync("ffmpeg", args, { stdio: "ignore", timeout: 45000 });
+    const outBuf = fs.readFileSync(outFile);
+    if (outBuf.byteLength > 0 && outBuf.byteLength <= 49 * 1024 * 1024) {
+      return { buf: outBuf, ext: "mp4", contentType: "video/mp4", meta, muxed: true };
+    }
+    return { buf, ext: origExt, contentType: origExt === "webm" ? "video/webm" : "video/mp4", meta, muxed: false };
+  } catch (err) {
+    console.warn("[warn] ffmpeg mux gagal, pakai file asli:", err.message);
+    return { buf, ext: origExt, contentType: origExt === "webm" ? "video/webm" : "video/mp4", meta: {}, muxed: false };
+  } finally {
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
+async function prepareVideoPayload(videoUrl, referer, cookie) {
+  const dl = await downloadMediaBuffer(videoUrl, referer, cookie, 49 * 1024 * 1024);
+  if (dl.tooLarge) return { tooLarge: true };
+  if (!dl.ok) return { ok: false };
+  const ct = dl.contentType || "video/mp4";
+  const origExt = ct.includes("webm") || /\.webm(?:[?#]|$)/i.test(videoUrl) ? "webm" : "mp4";
+  const processed = ensureVideoAsRealVideo(dl.buf, origExt);
+  return { ok: true, ...processed };
+}
+
+async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie = "", cache = null) {
   const hasButton = /^https?:\/\//i.test(post.detail_url || "");
   const replyMarkup = hasButton
     ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
@@ -991,42 +1092,74 @@ async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie =
     : [];
   let extraNote = "";
 
-  // 1. REAL VIDEO (sendVideo via URL, then binary upload up to 49 MB)
+  // 1. REAL VIDEO — prefer download + ffmpeg silent-audio mux so Telegram NEVER turns short/silent MP4s into GIFs!
   if (post.media_kind !== "gallery" && /^https?:\/\//i.test(videoUrl)) {
     const isHls = /\.m3u8(?:[?#]|$)/i.test(videoUrl);
     if (isHls) {
       extraNote = "Format HLS (.m3u8) — tonton lewat tombol di bawah";
     } else {
       const caption = buildPostCaptionSafe(post, matchedTags, { includeLink: !hasButton });
-      const direct = await tgCall(baseApi, "sendVideo", {
-        chat_id: chatId,
-        video: videoUrl,
-        caption,
-        parse_mode: "HTML",
-        supports_streaming: true,
-        ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-      });
-      if (direct.ok) return { ok: true, mode: "video_url" };
+      let handledTooLarge = false;
 
-      try {
-        const dl = await downloadMediaBuffer(videoUrl, referer, cookie, 49 * 1024 * 1024);
-        if (dl.tooLarge) {
-          extraNote = "Video >50MB (batas Telegram Bot) — tonton lewat tombol di bawah";
-        } else if (dl.ok) {
-          const ct = dl.contentType || "video/mp4";
-          const ext = ct.includes("webm") ? "webm" : "mp4";
-          const fd = new FormData();
-          fd.append("chat_id", chatId);
-          fd.append("caption", caption);
-          fd.append("parse_mode", "HTML");
-          fd.append("supports_streaming", "true");
-          if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
-          fd.append("video", new Blob([dl.buf], { type: ct }), `${post.id}.${ext}`);
-          const up = await tgSendForm(baseApi, "sendVideo", fd);
-          if (up.ok) return { ok: true, mode: "video_upload" };
+      if (hasFfmpeg()) {
+        try {
+          if (cache && cache.videoPrepared === undefined) {
+            cache.videoPrepared = await prepareVideoPayload(videoUrl, referer, cookie);
+          }
+          const prep = cache ? cache.videoPrepared : await prepareVideoPayload(videoUrl, referer, cookie);
+          if (prep && prep.tooLarge) {
+            handledTooLarge = true;
+            extraNote = "Video >50MB (batas Telegram Bot) — tonton lewat tombol di bawah";
+          } else if (prep && prep.ok) {
+            const fd = new FormData();
+            fd.append("chat_id", chatId);
+            fd.append("caption", caption);
+            fd.append("parse_mode", "HTML");
+            fd.append("supports_streaming", "true");
+            if (prep.meta?.duration) fd.append("duration", String(prep.meta.duration));
+            if (prep.meta?.width) fd.append("width", String(prep.meta.width));
+            if (prep.meta?.height) fd.append("height", String(prep.meta.height));
+            if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
+            fd.append("video", new Blob([prep.buf], { type: prep.contentType }), `${post.id}.${prep.ext}`);
+            const up = await tgSendForm(baseApi, "sendVideo", fd);
+            if (up.ok) return { ok: true, mode: prep.muxed ? "video_muxed" : "video_upload" };
+          }
+        } catch {
+          // fall through to direct URL attempt
         }
-      } catch {
-        extraNote = "Video gagal diunggah — tonton lewat tombol di bawah";
+      }
+
+      if (!handledTooLarge) {
+        const direct = await tgCall(baseApi, "sendVideo", {
+          chat_id: chatId,
+          video: videoUrl,
+          caption,
+          parse_mode: "HTML",
+          supports_streaming: true,
+          ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+        });
+        if (direct.ok) return { ok: true, mode: "video_url" };
+
+        try {
+          const dl = await downloadMediaBuffer(videoUrl, referer, cookie, 49 * 1024 * 1024);
+          if (dl.tooLarge) {
+            extraNote = "Video >50MB (batas Telegram Bot) — tonton lewat tombol di bawah";
+          } else if (dl.ok) {
+            const ct = dl.contentType || "video/mp4";
+            const ext = ct.includes("webm") ? "webm" : "mp4";
+            const fd = new FormData();
+            fd.append("chat_id", chatId);
+            fd.append("caption", caption);
+            fd.append("parse_mode", "HTML");
+            fd.append("supports_streaming", "true");
+            if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
+            fd.append("video", new Blob([dl.buf], { type: ct }), `${post.id}.${ext}`);
+            const up = await tgSendForm(baseApi, "sendVideo", fd);
+            if (up.ok) return { ok: true, mode: "video_upload" };
+          }
+        } catch {
+          extraNote = "Video gagal diunggah — tonton lewat tombol di bawah";
+        }
       }
     }
   }
@@ -1546,8 +1679,9 @@ async function run() {
         }
         if (canSendTg && siteTargets.length > 0) {
           const matchedTags = matchWatchlist(sample, prefs.watchlist);
+          const postCache = {};
           for (const tgt of siteTargets) {
-            await sendPostNotification(tgt.baseApi, tgt.chatId, sample, matchedTags, cookie);
+            await sendPostNotification(tgt.baseApi, tgt.chatId, sample, matchedTags, cookie, postCache);
           }
           console.log(`[test-sent] ${host}: #${sample.id} (${siteTargets.length} channel)`);
         } else {
@@ -1596,10 +1730,11 @@ async function run() {
             await sleep(1200);
           }
           let lastMode = "";
+          const postCache = {};
           for (let ti = 0; ti < siteTargets.length; ti++) {
             if (ti > 0) await sleep(600);
             const tgt = siteTargets[ti];
-            const res = await sendPostNotification(tgt.baseApi, tgt.chatId, post, matchedTags, cookie);
+            const res = await sendPostNotification(tgt.baseApi, tgt.chatId, post, matchedTags, cookie, postCache);
             lastMode = res.mode;
           }
           sentCount++;
