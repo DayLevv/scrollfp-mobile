@@ -10,6 +10,11 @@ on:
         required: false
         type: boolean
         default: true
+      sync_homepage:
+        description: "Kirim SEMUA postingan di halaman utama idolfap & idolfake sekarang (sekali jalan)"
+        required: false
+        type: boolean
+        default: false
       test_alert:
         description: "Kirim 3 simulasi alert teknis ke Scroll Fap Alert (tanpa ubah state)"
         required: false
@@ -57,6 +62,7 @@ jobs:
           IDOLFAP_COOKIE: ${{ secrets.IDOLFAP_COOKIE }}
           IDOLFAKE_COOKIE: ${{ secrets.IDOLFAKE_COOKIE }}
           SEND_LATEST: ${{ github.event.inputs.send_latest || 'false' }}
+          SYNC_HOMEPAGE: ${{ github.event.inputs.sync_homepage || 'false' }}
           TEST_ALERT: ${{ github.event.inputs.test_alert || 'false' }}
         run: node repo/notifier/check-posts.mjs --config repo/notifier/config.json --state state/state.json
 

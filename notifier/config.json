@@ -16,7 +16,7 @@
   "mode": "all",
   "watchlist": [],
   "statuses": ["public", "locked", "unpublic"],
-  "maxNotifyPerRun": 15,
+  "maxNotifyPerRun": 40,
   "maxSeenIds": 400,
   "errorAlertCooldownHours": 6,
   "enableTelegramCommands": true

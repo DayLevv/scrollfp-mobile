@@ -34,6 +34,7 @@ function parseArgs(argv) {
     dryRun: false,
     writeState: false,
     sendLatest: process.env.SEND_LATEST === "true",
+    syncHomepage: process.env.SYNC_HOMEPAGE === "true",
     testAlert: process.env.TEST_ALERT === "true",
     fixtures: {},
   };
@@ -44,6 +45,7 @@ function parseArgs(argv) {
     else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--write-state") args.writeState = true;
     else if (a === "--send-latest") args.sendLatest = true;
+    else if (a === "--sync-homepage") args.syncHomepage = true;
     else if (a === "--test-alert") args.testAlert = true;
     else if (a === "--fixture" && argv[i + 1]) {
       const pair = argv[++i];
@@ -775,7 +777,11 @@ async function fetchPage(url, { cookie = "", referer = "" } = {}) {
   }
 }
 
-async function tgCall(baseApi, method, body) {
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function tgCall(baseApi, method, body, attempt = 0) {
   const res = await fetch(`${baseApi}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -787,16 +793,26 @@ async function tgCall(baseApi, method, body) {
   } catch {
     data = {};
   }
+  if (res.status === 429 && attempt < 3) {
+    const waitSec = Number(data?.parameters?.retry_after || 5);
+    await sleep(Math.min(waitSec + 1, 35) * 1000);
+    return tgCall(baseApi, method, body, attempt + 1);
+  }
   return { ok: res.ok && data.ok !== false, status: res.status, data };
 }
 
-async function tgSendForm(baseApi, method, formData) {
+async function tgSendForm(baseApi, method, formData, attempt = 0) {
   const res = await fetch(`${baseApi}/${method}`, { method: "POST", body: formData });
   let data = {};
   try {
     data = await res.json();
   } catch {
     data = {};
+  }
+  if (res.status === 429 && attempt < 3) {
+    const waitSec = Number(data?.parameters?.retry_after || 5);
+    await sleep(Math.min(waitSec + 1, 35) * 1000);
+    return tgSendForm(baseApi, method, formData, attempt + 1);
   }
   return { ok: res.ok && data.ok !== false, status: res.status, data };
 }
@@ -885,8 +901,46 @@ function formatStatusReply(config, state, bots = {}) {
   return lines.join("\n");
 }
 
+async function ensureBotCommandsMenu(radarBot, state) {
+  if (!radarBot || state.commandsMenuVersion === 1) return;
+  const r = await tgCall(radarBot.baseApi, "setMyCommands", {
+    commands: [
+      { command: "help", description: "Daftar perintah Scroll Fap Radar" },
+      { command: "status", description: "Cek status website & run terakhir" },
+      { command: "tags", description: "Lihat mode & watchlist tag/idol" },
+      { command: "watch", description: "Tambah tag/idol (contoh: /watch chaewon)" },
+      { command: "unwatch", description: "Hapus tag/idol dari watchlist" },
+      { command: "mode", description: "Ganti mode: all atau filter" },
+    ],
+  });
+  if (r.ok) state.commandsMenuVersion = 1;
+}
+
+async function isAuthorizedCommandSender(baseApi, targetChatId, msg, adminChatIds) {
+  const msgChatId = String(msg.chat?.id ?? "");
+  if (msgChatId === String(targetChatId)) return true;
+  if (adminChatIds.has(msgChatId)) return true;
+  const fromId = msg.from?.id;
+  if (fromId && adminChatIds.has(String(fromId))) return true;
+  // Allow private DM commands from creator/admin of the target channel.
+  if (fromId && String(targetChatId).startsWith("-100")) {
+    try {
+      const m = await tgCall(baseApi, "getChatMember", {
+        chat_id: targetChatId,
+        user_id: fromId,
+      });
+      const st = String(m.data?.result?.status || "");
+      if (m.ok && (st === "creator" || st === "administrator")) return true;
+    } catch {
+      // ignore and deny
+    }
+  }
+  return false;
+}
+
 async function processTelegramCommands(radarBot, alertBot, config, state, cooldownMs, cooldownHours, bots = {}) {
   if (!radarBot || config.enableTelegramCommands === false || process.env.TG_COMMANDS === "false") return;
+  await ensureBotCommandsMenu(radarBot, state);
   const baseApi = radarBot.baseApi;
   const chatId = radarBot.chatId;
   const offset = Number(state.tgUpdateOffset || 0);
@@ -906,6 +960,11 @@ async function processTelegramCommands(radarBot, alertBot, config, state, cooldo
 
   let maxUpdateId = offset - 1;
   const targetChat = String(chatId);
+  const adminChatIds = new Set(
+    [process.env.TG_ADMIN_USER_ID, process.env.TG_CHAT_ID]
+      .map((s) => String(s || "").trim())
+      .filter(Boolean),
+  );
 
   for (const upd of res.data.result) {
     if (typeof upd.update_id === "number" && upd.update_id > maxUpdateId) {
@@ -913,7 +972,9 @@ async function processTelegramCommands(radarBot, alertBot, config, state, cooldo
     }
     const msg = upd.message || upd.channel_post;
     if (!msg || !msg.text) continue;
-    if (String(msg.chat?.id ?? "") !== targetChat) continue;
+    const replyChatId = String(msg.chat?.id ?? "");
+    const allowed = await isAuthorizedCommandSender(baseApi, targetChat, msg, adminChatIds);
+    if (!allowed) continue;
 
     const raw = msg.text.trim();
     const m = raw.match(/^\/([a-z]+)(?:@\w+)?(?:\s+([\s\S]*))?$/i);
@@ -971,19 +1032,21 @@ async function processTelegramCommands(radarBot, alertBot, config, state, cooldo
       reply = formatStatusReply(config, state, bots);
     } else if (cmd === "help" || cmd === "start") {
       reply = [
-        "<b>📖 Perintah Scroll Fap Radar</b>",
-        "<code>/watch nama1, nama2</code> — tambah tag/idol",
-        "<code>/unwatch nama</code> — hapus tag/idol",
-        "<code>/tags</code> — lihat daftar filter & mode",
-        "<code>/mode all</code> — notif semua postingan",
-        "<code>/mode filter</code> — hanya notif yg cocok tag/idol",
-        "<code>/status</code> — cek status site & terakhir jalan",
+        "<b>📡 Perintah Scroll Fap Radar</b>",
+        "<code>/watch a, b</code> — tambah tag/idol",
+        "<code>/unwatch a</code> — hapus tag/idol",
+        "<code>/tags</code> — lihat mode & watchlist",
+        "<code>/mode all</code> — semua postingan",
+        "<code>/mode filter</code> — hanya tag/idol",
+        "<code>/status</code> — cek status site",
+        "",
+        "<i>⏱ Diproses otomatis tiap jadwal cek (~10 menit).</i>",
       ].join("\n");
     }
 
     if (reply) {
       await tgCall(baseApi, "sendMessage", {
-        chat_id: chatId,
+        chat_id: replyChatId || chatId,
         text: reply,
         parse_mode: "HTML",
         disable_web_page_preview: true,
@@ -1167,7 +1230,7 @@ async function run() {
     siteState.lastTopId = uniquePosts[0].id;
     const seenSet = new Set(siteState.seenIds || []);
 
-    if (!siteState.initialized) {
+    if (!siteState.initialized && !args.syncHomepage) {
       siteState.initialized = true;
       siteState.seenIds = uniquePosts.map((p) => p.id).slice(0, maxSeen);
       baselineInitHosts.push(host);
@@ -1194,8 +1257,16 @@ async function run() {
       continue;
     }
 
-    const newPosts = uniquePosts.filter((p) => !seenSet.has(p.id));
-    console.log(`[diff] ${host}: ${newPosts.length} postingan baru`);
+    if (args.syncHomepage && !siteState.initialized) {
+      siteState.initialized = true;
+    }
+
+    const newPosts = args.syncHomepage ? uniquePosts : uniquePosts.filter((p) => !seenSet.has(p.id));
+    console.log(
+      args.syncHomepage
+        ? `[sync-homepage] ${host}: mengirim semua ${newPosts.length} postingan di halaman utama`
+        : `[diff] ${host}: ${newPosts.length} postingan baru`,
+    );
 
     // Send oldest -> newest so Telegram timeline reads naturally.
     const toProcess = newPosts.slice(0, maxNotify).reverse();
@@ -1221,6 +1292,9 @@ async function run() {
 
       if (canSendTg && radarBot) {
         try {
+          if (sentCount > 0 && toProcess.length > 2) {
+            await sleep(1200);
+          }
           const res = await sendPostNotification(radarBot.baseApi, radarBot.chatId, post, matchedTags, cookie);
           sentCount++;
           console.log(`[sent:${res.mode}] ${host} #${post.id} [${post.status}] ${post.title}`);
@@ -1263,11 +1337,10 @@ async function run() {
       chat_id: radarBot.chatId,
       text: [
         `📡 <b>Scroll Fap Radar aktif!</b>`,
-        `Site baseline: <b>${escapeHtml(baselineInitHosts.join(", "))}</b>`,
-        `Interval cek: ~10 menit (24/7 via GitHub Actions)`,
-        `Mode: <b>${state.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan (unlock/lock/unpublik)"}</b>`,
+        `Site: <b>${escapeHtml(baselineInitHosts.join(", "))}</b> · cek tiap ~10 menit`,
+        `Mode: <b>${state.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan"}</b>`,
         "",
-        `Kirim <code>/help</code> untuk atur filter tag/idol langsung dari Telegram.`,
+        `<i>Kirim <code>/help</code> di bot/channel ini (dibalas pada jadwal cek berikutnya).</i>`,
       ].join("\n"),
       parse_mode: "HTML",
     });
