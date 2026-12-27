@@ -1673,6 +1673,38 @@
     return items;
   }
 
+  function enrichTitleFromTags(rawTitle, tags, id) {
+    const title = String(rawTitle || "").trim();
+    const list = Array.isArray(tags) ? tags : [];
+    const nonAuthor = list
+      .filter((t) => t && t.label && !t.isAuthor)
+      .map((t) => String(t.label).trim())
+      .filter(Boolean);
+    if (nonAuthor.length === 0) return title || String(id || "");
+
+    const lowerTitle = title.toLowerCase();
+    const isGeneric =
+      !title ||
+      title === String(id || "") ||
+      /^(?:nude|sex|hot|fake|solo|selfie|cute|video|photo|gallery|pic|pics|set|fucking|blowjob|titjob|boobs|tits|ass|pussy|shows? (?:boobs|tits|ass|pussy)|no title|untitled)$/i.test(
+        title,
+      ) ||
+      (title.length <= 12 && !title.includes("-") && !title.includes(" "));
+
+    if (!isGeneric) return title;
+
+    // Ambil maksimal 4 tag utama yang bukan sama persis dengan judul saat ini.
+    const primary = nonAuthor.filter(
+      (lbl) =>
+        lbl.toLowerCase() !== lowerTitle &&
+        !/^(?:singer|actor|actress|model|idol|kpop|japanese|korean|group|female|male)$/i.test(lbl),
+    );
+    const chosen = (primary.length > 0 ? primary : nonAuthor).slice(0, 4);
+    if (chosen.length === 0) return title;
+    const prefix = chosen.join(", ");
+    return title && title !== String(id || "") ? `${prefix} - ${title}` : prefix;
+  }
+
   function resolveDetailFromDoc(doc, html, detailUrl, item) {
     const extractVideo = () => {
       const selectors = [
@@ -1811,6 +1843,9 @@
     if (detailTags.length > 0) {
       updated.tags = mergeTags(item.tags, detailTags);
     }
+    if (Array.isArray(updated.tags) && updated.tags.length > 0) {
+      updated.title = enrichTitleFromTags(updated.title, updated.tags, updated.id);
+    }
     if (!ok) {
       const pageText = String((doc.body && doc.body.textContent) || "").toLowerCase();
       const isExclusive =
@@ -1818,7 +1853,12 @@
           pageText,
         );
       if (isExclusive) {
-        return { _locked: true, _reason: "Konten eksklusif kreator (tidak publik)" };
+        return {
+          _locked: true,
+          _reason: "Konten eksklusif kreator (tidak publik)",
+          _tags: updated.tags || item.tags || [],
+          _title: updated.title || item.title || "",
+        };
       }
       return null;
     }
@@ -3008,9 +3048,16 @@
           const resolved = resolveDetailFromDoc(doc, html, item.detail_url, item);
           if (!resolved) throw new Error("Media tidak ditemukan di halaman detail");
           if (resolved._locked) {
+            if (Array.isArray(resolved._tags) && resolved._tags.length > 0) {
+              item.tags = mergeTags(item.tags, resolved._tags);
+            }
+            if (resolved._title) item.title = resolved._title;
             lockedReasons.set(item.id, resolved._reason || "Konten eksklusif / terkunci");
             const lockCard = getCard(idx);
             if (lockCard) {
+              const tEl = lockCard.querySelector(".title");
+              if (tEl && item.title) tEl.textContent = item.title;
+              renderPostTags(lockCard, item);
               syncKindTag(lockCard, item);
               if (idx === activeIndex) {
                 setStatusPill(lockCard, `🔒 ${lockedReasons.get(item.id)}`, false);
@@ -3035,11 +3082,15 @@
               oldCard.replaceWith(rep);
               observer.observe(rep);
             } else if (resolved.media_kind === "gallery") {
+              const tEl = oldCard.querySelector(".title");
+              if (tEl && resolved.title) tEl.textContent = resolved.title;
               renderGallerySlide(oldCard, resolved, gallerySlideById.get(resolved.id) || 0);
               syncKindTag(oldCard, resolved);
               syncLikeUI(oldCard, resolved.id);
               renderPostTags(oldCard, resolved);
             } else {
+              const tEl = oldCard.querySelector(".title");
+              if (tEl && resolved.title) tEl.textContent = resolved.title;
               syncKindTag(oldCard, resolved);
               syncLikeUI(oldCard, resolved.id);
               renderPostTags(oldCard, resolved);
