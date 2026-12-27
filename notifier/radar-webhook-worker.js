@@ -77,7 +77,7 @@ function ghHeaders(env) {
 }
 
 async function loadPrefs(env) {
-  const fallback = { mode: "all", watchlist: [] };
+  const fallback = { mode: "all", watchlist: [], hideUnpublic: false };
   if (!env.GH_TOKEN || !env.GH_REPO) return fallback;
   const res = await fetch(`${GH_API_BASE}/repos/${env.GH_REPO}/actions/variables/${VAR_NAME}`, {
     headers: ghHeaders(env),
@@ -91,6 +91,7 @@ async function loadPrefs(env) {
       watchlist: Array.isArray(parsed.watchlist)
         ? parsed.watchlist.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
         : [],
+      hideUnpublic: Boolean(parsed.hideUnpublic),
     };
   } catch {
     return fallback;
@@ -102,6 +103,7 @@ async function savePrefs(env, prefs) {
   const payload = JSON.stringify({
     mode: prefs.mode === "filter" ? "filter" : "all",
     watchlist: Array.isArray(prefs.watchlist) ? prefs.watchlist : [],
+    hideUnpublic: Boolean(prefs.hideUnpublic),
   });
   const patchRes = await fetch(`${GH_API_BASE}/repos/${env.GH_REPO}/actions/variables/${VAR_NAME}`, {
     method: "PATCH",
@@ -172,6 +174,7 @@ function buildHelpText() {
     "<code>/tags</code> — lihat mode &amp; watchlist",
     "<code>/mode all</code> — semua postingan",
     "<code>/mode filter</code> — hanya tag/idol",
+    "<code>/unpublic on|off</code> — tampil/sembunyikan unpublik",
     "<code>/check</code> — paksa cek website sekarang",
     "<code>/status</code> — cek status site",
     "",
@@ -181,10 +184,11 @@ function buildHelpText() {
 
 function buildStatusText(prefs, state) {
   const modeLabel = prefs.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan";
+  const unpubLabel = prefs.hideUnpublic ? "Disembunyikan" : "Ditampilkan";
   const wl = prefs.watchlist || [];
   const lines = [
     "<b>📡 Status Scroll Fap Radar</b>",
-    `Mode: <b>${modeLabel}</b>`,
+    `Mode: <b>${modeLabel}</b> · Unpublik: <b>${unpubLabel}</b>`,
     `Watchlist (${wl.length}): ${wl.length ? escapeHtml(wl.join(", ")) : "<i>kosong</i>"}`,
     `Terakhir cek: <code>${state?.lastRunAt ? escapeHtml(formatWibTime(new Date(state.lastRunAt))) : "-"}</code>`,
   ];
@@ -255,6 +259,7 @@ export default {
       const wl = prefs.watchlist || [];
       reply = [
         `Mode: <b>${prefs.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan"}</b>`,
+        `Unpublik: <b>${prefs.hideUnpublic ? "Disembunyikan" : "Ditampilkan"}</b>`,
         `Watchlist (${wl.length}): ${wl.length ? escapeHtml(wl.join(", ")) : "<i>kosong</i>"}`,
       ].join("\n");
     } else if (cmd === "watch" || cmd === "addtag") {
@@ -312,6 +317,24 @@ export default {
           : "⚠️ Gagal menyimpan ke GitHub Variable <code>RADAR_PREFS</code>.";
       } else {
         reply = "Gunakan: <code>/mode all</code> atau <code>/mode filter</code>";
+      }
+    } else if (cmd === "unpublic") {
+      if (/^(?:off|hide|sembunyi|0|false)$/i.test(arg)) {
+        const prefs = await loadPrefs(env);
+        prefs.hideUnpublic = true;
+        const saved = await savePrefs(env, prefs);
+        reply = saved
+          ? "🙈 Postingan <b>Unpublik</b> sekarang <b>disembunyikan</b> (tidak akan dikirim ke IF/FK/SR)."
+          : "⚠️ Gagal menyimpan ke GitHub Variable <code>RADAR_PREFS</code>.";
+      } else if (/^(?:on|show|tampil|1|true)$/i.test(arg)) {
+        const prefs = await loadPrefs(env);
+        prefs.hideUnpublic = false;
+        const saved = await savePrefs(env, prefs);
+        reply = saved
+          ? "👁‍🗨 Postingan <b>Unpublik</b> sekarang <b>ditampilkan</b> kembali."
+          : "⚠️ Gagal menyimpan ke GitHub Variable <code>RADAR_PREFS</code>.";
+      } else {
+        reply = "Gunakan: <code>/unpublic off</code> (sembunyikan) atau <code>/unpublic on</code> (tampilkan)";
       }
     } else if (cmd === "check" || cmd === "sync") {
       const r = await dispatchWorkflow(env);

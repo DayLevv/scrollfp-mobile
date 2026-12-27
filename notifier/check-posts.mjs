@@ -1352,7 +1352,10 @@ async function run() {
         if (Array.isArray(extPrefs.watchlist)) {
           state.watchlist = extPrefs.watchlist.map((s) => String(s).trim().toLowerCase()).filter(Boolean);
         }
-        console.log(`[prefs] Loaded RADAR_PREFS: mode=${state.mode}, watchlist=${state.watchlist.length}`);
+        if (typeof extPrefs.hideUnpublic === "boolean") {
+          state.hideUnpublic = extPrefs.hideUnpublic;
+        }
+        console.log(`[prefs] Loaded RADAR_PREFS: mode=${state.mode}, watchlist=${state.watchlist.length}, hideUnpublic=${Boolean(state.hideUnpublic)}`);
       }
     } catch (err) {
       console.warn("[warn] RADAR_PREFS JSON tidak valid:", err.message);
@@ -1397,10 +1400,13 @@ async function run() {
     throw new Error("TG_RADAR_BOT_TOKEN/TG_RADAR_CHAT_ID (atau fallback TG_BOT_TOKEN/TG_CHAT_ID) wajib diset.");
   }
 
+  const baseStatuses = Array.isArray(config.statuses) && config.statuses.length > 0
+    ? config.statuses
+    : ["public", "locked", "unpublic"];
   const prefs = {
     mode: state.mode,
     watchlist: state.watchlist,
-    statuses: config.statuses || ["public", "locked", "unpublic"],
+    statuses: state.hideUnpublic ? baseStatuses.filter((s) => s !== "unpublic") : baseStatuses,
   };
   const maxSeen = Number(config.maxSeenIds || 400);
   const maxNotify = Number(config.maxNotifyPerRun || 15);
@@ -1439,8 +1445,15 @@ async function run() {
     const siteSlug = host.split(".")[0].replace(/[^a-z0-9]/gi, "").toUpperCase();
     const siteChatId = String(process.env[`TG_${siteSlug}_CHAT_ID`] || "").trim().replace(/\s+/g, "");
     const siteBotToken = String(process.env[`TG_${siteSlug}_BOT_TOKEN`] || "").trim();
-    const siteTargetBot =
-      buildTelegramApi(siteBotToken || radarBot?.token, siteChatId || radarBot?.chatId) || radarBot;
+    const siteSpecificBot = siteChatId || siteBotToken
+      ? buildTelegramApi(siteBotToken || radarBot?.token, siteChatId || radarBot?.chatId)
+      : null;
+    // Fan-out to both per-site channel (IF/FK) and combined Radar channel (SR) without duplicating the same chat.
+    const siteTargets = [];
+    if (siteSpecificBot) siteTargets.push(siteSpecificBot);
+    if (radarBot && (!siteSpecificBot || siteSpecificBot.chatId !== radarBot.chatId || siteSpecificBot.token !== radarBot.token)) {
+      siteTargets.push(radarBot);
+    }
     const cookie = site.cookieEnv ? String(process.env[site.cookieEnv] || "").trim() : "";
     if (!state.sites[host]) {
       state.sites[host] = { initialized: false, seenIds: [], lastTopId: "", lastError: "", lastErrorAlertAt: 0 };
@@ -1531,10 +1544,12 @@ async function run() {
             // keep listing info
           }
         }
-        if (canSendTg && siteTargetBot) {
+        if (canSendTg && siteTargets.length > 0) {
           const matchedTags = matchWatchlist(sample, prefs.watchlist);
-          await sendPostNotification(siteTargetBot.baseApi, siteTargetBot.chatId, sample, matchedTags, cookie);
-          console.log(`[test-sent] ${host}: #${sample.id}`);
+          for (const tgt of siteTargets) {
+            await sendPostNotification(tgt.baseApi, tgt.chatId, sample, matchedTags, cookie);
+          }
+          console.log(`[test-sent] ${host}: #${sample.id} (${siteTargets.length} channel)`);
         } else {
           console.log(`[dry-run latest] ${host}:\n${buildPostMessage(sample)}\n`);
         }
@@ -1575,14 +1590,20 @@ async function run() {
         continue;
       }
 
-      if (canSendTg && siteTargetBot) {
+      if (canSendTg && siteTargets.length > 0) {
         try {
           if (sentCount > 0 && toProcess.length > 2) {
             await sleep(1200);
           }
-          const res = await sendPostNotification(siteTargetBot.baseApi, siteTargetBot.chatId, post, matchedTags, cookie);
+          let lastMode = "";
+          for (let ti = 0; ti < siteTargets.length; ti++) {
+            if (ti > 0) await sleep(600);
+            const tgt = siteTargets[ti];
+            const res = await sendPostNotification(tgt.baseApi, tgt.chatId, post, matchedTags, cookie);
+            lastMode = res.mode;
+          }
           sentCount++;
-          console.log(`[sent:${res.mode}] ${host} #${post.id} [${post.status}] ${post.title}`);
+          console.log(`[sent:${lastMode}] ${host} #${post.id} [${post.status}] ${post.title} (${siteTargets.length} channel)`);
         } catch (err) {
           console.error(`[tg-error] ${host} #${post.id}:`, err.message);
           if (alertBot && alertBot.token !== radarBot.token) {
