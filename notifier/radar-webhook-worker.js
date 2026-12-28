@@ -534,21 +534,50 @@ export default {
       if (runs.length === 0) {
         reply = "ℹ️ Tidak ada data job GitHub Actions (cek <code>GH_TOKEN</code>).";
       } else {
-        const lines = ["<b>⚙️ Antrean &amp; Status Job Terbaru</b>"];
-        for (const run of runs) {
+        const mapStatus = (run) => {
           const st = run.status === "completed" ? run.conclusion : run.status;
-          const icon =
-            run.status === "queued"
-              ? "⏳"
-              : run.status === "in_progress"
-                ? "🔄"
-                : run.conclusion === "success"
-                  ? "✅"
-                  : run.conclusion === "failure"
-                    ? "❌"
-                    : "⚪";
+          if (st === "in_progress") return { icon: "🔵", label: "Berjalan" };
+          if (st === "pending" || st === "queued" || st === "waiting") return { icon: "🟡", label: "Antre (Pending)" };
+          if (st === "requested") return { icon: "🟡", label: "Diminta" };
+          if (st === "success") return { icon: "🟢", label: "Selesai" };
+          if (st === "failure" || st === "timed_out") return { icon: "🔴", label: st === "timed_out" ? "Timeout" : "Gagal" };
+          if (st === "cancelled") return { icon: "🟠", label: "Dibatalkan" };
+          if (st === "skipped") return { icon: "⚪", label: "Dilewati" };
+          return { icon: "⚪", label: String(st || "unknown") };
+        };
+        const shortName = (name) => {
+          const s = String(name || "Workflow");
+          if (/backfill archive/i.test(s)) return "Arsip Old Media";
+          if (/scroll fap radar/i.test(s)) return "Radar (IF/FK/SR)";
+          if (/backfill edit/i.test(s)) return "Backfill Edit";
+          return s;
+        };
+        const mapEvent = (ev) => (ev === "schedule" ? "cron" : ev === "workflow_dispatch" ? "manual" : String(ev || ""));
+        const pendingCount = runs.filter((r) => ["pending", "queued", "waiting"].includes(r.status)).length;
+        const cancelledCount = runs.filter((r) => r.conclusion === "cancelled").length;
+        const runningArch = runs.find((r) => r.status === "in_progress" && /backfill/i.test(r.name || ""));
+        const lines = ["<b>⚙️ Antrean &amp; Status Job Terbaru</b>", ""];
+        if (runningArch) {
+          lines.push("<blockquote>⚠️ <b>Arsip Old Media</b> sedang berjalan — job Radar ikut antre (1 grup antrean agar <code>state.json</code> tidak bentrok).</blockquote>", "");
+        } else if (pendingCount > 0 && cancelledCount >= 2) {
+          lines.push("<blockquote>💡 Banyak run 🟠 <b>Dibatalkan</b> karena job sebelumnya masih berjalan (GitHub hanya simpan 1 job antre per grup).</blockquote>", "");
+        }
+        for (const run of runs) {
+          const { icon, label } = mapStatus(run);
           const created = run.created_at ? formatWibTime(new Date(run.created_at)).slice(-12) : "-";
-          lines.push(`${icon} <b>${escapeHtml(run.name || "Workflow")}</b> · <code>${escapeHtml(st)}</code> · ${escapeHtml(created)}`);
+          const ev = mapEvent(run.event);
+          const title = escapeHtml(shortName(run.name));
+          const linked = run.html_url ? `<a href="${escapeHtml(run.html_url)}">${title}</a>` : title;
+          let dur = "";
+          if (run.run_started_at) {
+            const startMs = Date.parse(run.run_started_at);
+            const endMs = run.status === "completed" && run.updated_at ? Date.parse(run.updated_at) : Date.now();
+            if (Number.isFinite(startMs) && endMs >= startMs) {
+              const sec = Math.round((endMs - startMs) / 1000);
+              dur = sec >= 60 ? ` · ${Math.floor(sec / 60)}m${sec % 60}d` : ` · ${sec}d`;
+            }
+          }
+          lines.push(`${icon} <b>${label}</b> — ${linked}\n    <code>${escapeHtml(created)}${dur}</code>${ev ? ` · <i>${escapeHtml(ev)}</i>` : ""}`);
         }
         reply = lines.join("\n");
       }
@@ -638,8 +667,14 @@ export default {
   // Cloudflare Cron Trigger: fires ON TIME (no GitHub cron delay/skip), plus heartbeat & optional daily digest.
   async scheduled(event, env, ctx) {
     const task = async () => {
-      const r = await dispatchWorkflow(env);
-      if (!r.ok) console.error("scheduled dispatch failed:", r.status, r.error);
+      const recentRuns = await loadRecentRuns(env);
+      const archRunning = recentRuns.some((run) => run.status === "in_progress" && /backfill/i.test(run.name || ""));
+      if (archRunning) {
+        console.log("scheduled dispatch skipped: backfill workflow currently in_progress");
+      } else {
+        const r = await dispatchWorkflow(env);
+        if (!r.ok) console.error("scheduled dispatch failed:", r.status, r.error);
+      }
 
       // Optional daily digest via env DIGEST_HOUR_UTC (e.g. "14" for 21:00 WIB)
       if (env.DIGEST_HOUR_UTC !== undefined && String(env.DIGEST_HOUR_UTC).trim() !== "") {
