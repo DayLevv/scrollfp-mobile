@@ -521,7 +521,7 @@ function buildStatusText(prefs, state) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     if (request.method === "GET") {
       if (url.pathname === "/api/prefs") {
@@ -717,7 +717,7 @@ export default {
             const botUsername = String(env.TG_RADAR_BOT_USERNAME || "ScrollFapRadarBot").replace(/^@/, "");
             await tgCall(token, "answerCallbackQuery", {
               callback_query_id: cqId,
-              url: `https://t.me/${botUsername}?start=wp`,
+              url: `https://t.me/${botUsername}`,
             });
           } else {
             await answer("Mulai DM @ScrollFapRadarBot dulu lalu coba lagi.", true);
@@ -793,7 +793,7 @@ export default {
             if (added.length > 0) summary.push(`➕ Ditambah: ${escapeHtml(added.join(", "))}`);
             if (removed.length > 0) summary.push(`➖ Dihapus: ${escapeHtml(removed.join(", "))}`);
             if (!changed) summary.push("<i>Tidak ada perubahan.</i>");
-            summary.push("", formatGroupedTagsText(prefs));
+            summary.push("", formatGroupedTagsText(prefs), "", "<i>🧹 Otomatis terhapus dalam 10 detik...</i>");
             await tgCall(token, "editMessageText", {
               chat_id: cqChat.id,
               message_id: cqMsg.message_id,
@@ -805,6 +805,16 @@ export default {
               },
             });
             await answer(changed ? "✅ Watchlist disimpan!" : "Tidak ada perubahan.");
+            if (ctx && typeof ctx.waitUntil === "function" && cqChat?.id && cqMsg?.message_id) {
+              ctx.waitUntil(
+                new Promise((resolve) => setTimeout(resolve, 10000)).then(() =>
+                  tgCall(token, "deleteMessage", {
+                    chat_id: cqChat.id,
+                    message_id: cqMsg.message_id,
+                  }).catch(() => {}),
+                ),
+              );
+            }
           }
         }
       } else if (data === "wr") {

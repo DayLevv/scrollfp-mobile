@@ -69,7 +69,8 @@ assert.ok(albumFlat.some((b) => b.callback_data === "sva:500:3"), "album bar sho
 
 // 5. Verify radar-webhook-worker.js exports default handler with fetch & scheduled
 const workerSrc = fs.readFileSync(path.join(__dirname, "radar-webhook-worker.js"), "utf8");
-assert.ok(workerSrc.includes("?start=wp"), "worker should redirect Watch via ?start=wp");
+assert.ok(workerSrc.includes("https://t.me/${botUsername}"), "worker should redirect Watch to bot DM without ?start= MULAI bar");
+assert.ok(workerSrc.includes("setTimeout(resolve, 10000)"), "worker should auto-delete confirmation nota after 10s");
 assert.ok(workerSrc.includes("deleteCopiedMediaRange"), "worker should auto-delete copied DM media");
 assert.ok(workerSrc.includes("export default"), "worker should export default object");
 
