@@ -183,10 +183,13 @@ async function dispatchWithProgress(env, token, replyChatId, title, inputs = {},
     text: [
       title,
       `<code>${renderProgressBar(10)}</code> <b>10%</b>`,
-      "<i>Mengantre / menyiapkan runner GitHub Actions...</i>",
+      "<i>⏳ Mengantre / menyiapkan runner GitHub Actions... (bar ini akan otomatis berubah sampai 100%)</i>",
     ].join("\n"),
     parse_mode: "HTML",
     disable_web_page_preview: true,
+    reply_markup: {
+      inline_keyboard: [[{ text: "🔄 Cek Status Antrean", callback_data: "jobstat" }]],
+    },
   });
   const msgId = initMsg?.result?.message_id;
   const fullInputs = {
@@ -412,6 +415,20 @@ export default {
               : `Gagal memicu refresh (HTTP ${r.status || "?"}).`,
             !r.ok,
           );
+        }
+      } else if (data === "jobstat") {
+        const runs = await loadRecentRuns(env);
+        const runningArch = runs.find((r) => r.status === "in_progress" && /backfill/i.test(r.name || ""));
+        const activeRadar = runs.find((r) => r.status === "in_progress" && /radar/i.test(r.name || ""));
+        const queuedCount = runs.filter((r) => ["pending", "queued", "waiting"].includes(r.status)).length;
+        if (runningArch) {
+          await answer("🟡 Masih antre — Arsip Old Media sedang berjalan. Tunggu sampai selesai (jangan /check ulang).", true);
+        } else if (activeRadar) {
+          await answer("🔵 Runner Radar sedang berjalan — bar akan update otomatis sebentar lagi.");
+        } else if (queuedCount > 0) {
+          await answer(`🟡 Ada ${queuedCount} job sedang antre menyiapkan runner.`);
+        } else {
+          await answer("🟢 Tidak ada job berjalan/antre — silakan kirim /jobs untuk detail.");
         }
       } else {
         await answer("Aksi tidak dikenal.");

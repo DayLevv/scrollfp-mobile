@@ -2066,6 +2066,19 @@ async function run() {
   for (let siteIdx = 0; siteIdx < config.sites.length; siteIdx++) {
     const site = config.sites[siteIdx];
     const host = site.host.toLowerCase();
+    if (canSendTg && radarBot && args.reportChatId && args.progressMsgId && siteIdx > 0) {
+      const pct = Math.min(75, 30 + Math.round((siteIdx / config.sites.length) * 45));
+      await editProgressMessage(
+        radarBot,
+        args.reportChatId,
+        args.progressMsgId,
+        [
+          "<b>🔍 Mengecek Postingan Baru</b>",
+          `<code>${renderProgressBar(pct)}</code> <b>${pct}%</b>`,
+          `<i>Memeriksa <code>${escapeHtml(host)}</code> (${siteIdx + 1}/${config.sites.length})...</i>`,
+        ].join("\n"),
+      );
+    }
     const siteSlug = host.split(".")[0].replace(/[^a-z0-9]/gi, "").toUpperCase();
     const siteChatId = String(process.env[`TG_${siteSlug}_CHAT_ID`] || "").trim().replace(/\s+/g, "");
     const siteBotToken = String(process.env[`TG_${siteSlug}_BOT_TOKEN`] || "").trim();
@@ -2330,6 +2343,18 @@ async function run() {
   }
 
   // Check tracked locked/unpublic posts for status transitions -> public (UNLOCK!).
+  if (canSendTg && radarBot && args.reportChatId && args.progressMsgId) {
+    await editProgressMessage(
+      radarBot,
+      args.reportChatId,
+      args.progressMsgId,
+      [
+        "<b>🔍 Mengecek Postingan Baru</b>",
+        `<code>${renderProgressBar(80)}</code> <b>80%</b>`,
+        "<i>Memeriksa status unlock &amp; memperbarui statistik...</i>",
+      ].join("\n"),
+    );
+  }
   if (canSendTg && state.trackedLocked.length > 0) {
     const nowMs = Date.now();
     const keepLocked = [];
