@@ -79,8 +79,45 @@ function ghHeaders(env) {
   };
 }
 
+function splitAliasEntry(entry) {
+  return String(entry || "")
+    .split("·")
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s.length >= 2);
+}
+
+function buildFlatWatchlist(watchGroups, watchMembers, watchCreators) {
+  const set = new Set();
+  for (const list of [watchGroups, watchMembers, watchCreators]) {
+    for (const entry of Array.isArray(list) ? list : []) {
+      for (const part of splitAliasEntry(entry)) set.add(part);
+    }
+  }
+  return [...set];
+}
+
+function normalizeWatchList(arr) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of Array.isArray(arr) ? arr : []) {
+    const clean = String(raw || "").trim().replace(/\s+/g, " ");
+    const key = clean.toLowerCase();
+    if (!clean || key.length < 2 || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
 async function loadPrefs(env) {
-  const fallback = { mode: "all", watchlist: [], hideUnpublic: false };
+  const fallback = {
+    mode: "all",
+    watchlist: [],
+    watchGroups: [],
+    watchMembers: [],
+    watchCreators: [],
+    hideUnpublic: false,
+  };
   if (!env.GH_TOKEN || !env.GH_REPO) return fallback;
   const res = await fetch(`${GH_API_BASE}/repos/${env.GH_REPO}/actions/variables/${VAR_NAME}`, {
     headers: ghHeaders(env),
@@ -89,11 +126,28 @@ async function loadPrefs(env) {
   try {
     const data = await res.json();
     const parsed = JSON.parse(data.value || "{}");
+    const watchGroups = normalizeWatchList(parsed.watchGroups);
+    let watchMembers = normalizeWatchList(parsed.watchMembers);
+    const watchCreators = normalizeWatchList(parsed.watchCreators);
+    // Preserve any legacy flat watchlist entries that are not yet categorized.
+    const categorizedTokens = new Set(buildFlatWatchlist(watchGroups, watchMembers, watchCreators));
+    const legacyList = Array.isArray(parsed.watchlist)
+      ? parsed.watchlist.map((s) => String(s).trim()).filter((s) => s.length >= 2)
+      : [];
+    for (const item of legacyList) {
+      if (!categorizedTokens.has(item.toLowerCase())) {
+        watchMembers.push(item);
+        categorizedTokens.add(item.toLowerCase());
+      }
+    }
+    watchMembers = normalizeWatchList(watchMembers);
+    const watchlist = buildFlatWatchlist(watchGroups, watchMembers, watchCreators);
     return {
       mode: parsed.mode === "filter" ? "filter" : "all",
-      watchlist: Array.isArray(parsed.watchlist)
-        ? parsed.watchlist.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
-        : [],
+      watchlist,
+      watchGroups,
+      watchMembers,
+      watchCreators,
       hideUnpublic: Boolean(parsed.hideUnpublic),
     };
   } catch {
@@ -103,10 +157,17 @@ async function loadPrefs(env) {
 
 async function savePrefs(env, prefs) {
   if (!env.GH_TOKEN || !env.GH_REPO) return false;
+  const watchGroups = normalizeWatchList(prefs.watchGroups);
+  const watchMembers = normalizeWatchList(prefs.watchMembers);
+  const watchCreators = normalizeWatchList(prefs.watchCreators);
+  const watchlist = buildFlatWatchlist(watchGroups, watchMembers, watchCreators);
   const payload = JSON.stringify({
     mode: prefs.mode === "filter" ? "filter" : "all",
-    watchlist: Array.isArray(prefs.watchlist) ? prefs.watchlist : [],
     hideUnpublic: Boolean(prefs.hideUnpublic),
+    watchGroups,
+    watchMembers,
+    watchCreators,
+    watchlist,
   });
   const patchRes = await fetch(`${GH_API_BASE}/repos/${env.GH_REPO}/actions/variables/${VAR_NAME}`, {
     method: "PATCH",
@@ -123,6 +184,165 @@ async function savePrefs(env, prefs) {
     return postRes.ok;
   }
   return false;
+}
+
+const KNOWN_KPOP_GROUPS_RE =
+  /^(?:aespa|apink|a\s*pink|newjeans|new\s*jeans|lesserafim|le\s*sserafim|blackpink|black\s*pink|red\s*velvet|gidle|\(g\)i-dle|i-dle|iz\*?one|twice|ive|itzy|nmixx|stayc|babymonster|baby\s*monster|illit|kiss\s*of\s*life|triples|fromis_9|dreamcatcher|mamamoo|girls'?\s*generation|snsd|everglow|kep1er|loona|wjsn|gfriend|viviz|billlie|weeekly|rocket\s*punch|purple\s*kiss|lightsum|aoa|exid|sistar|kara|t-ara|2ne1|4minute|wonder\s*girls|miss\s*a|f\(x\)|after\s*school|momoland|clc|april|lovelyz|elris|alice|cignature|h1-key|fifty\s*fifty|young\s*posse|unis|meovv|izna|hearts2hearts|kiiikiii|tri\.be|nature|bvndit|secret\s*number|woo!?ah|cherry\s*bullet|lapillus|xg|katseye|niziu|oh\s*my\s*girl|bts|txt|nct|exo|seventeen|stray\s*kids|enhypen|ateez|jkt48|akb48|nogizaka46|riize|tws|boynextdoor|zb1|zerobaseone)$/i;
+
+const WATCH_NOISE_RE =
+  /^(?:fuck(?:ing)?|interracial|blowjob|bj|deepthroat|cumshot|cum|creampie|anal|hardcore|rough|softcore|pov|hd|4k|uhd|vr|ai|fake|deepfake|kpop|k-pop|idol|idols|korean|japanese|chinese|asian|western|nsfw|leaked?|leak|exclusive|public|private|hidden|hot|sexy|nude|naked|pussy|ass|butt|tits|boobs|breasts?|feet|foot|thighs?|legs?|lips?|mouth|tongue|face|body|bikini|lingerie|dress|skirt|outfit|fancam|cam|live|clip|short|full|part|edit|compilation|mix|remix|tribute|pmv|hmv|mv|teaser|trailer|behind|backstage|selfie|mirror|shower|bath|bed|bedroom|car|outdoor|indoor|solo|duo|group|lesbian|threesome|orgy|bukkake|gangbang|bdsm|bondage|spank|kiss|dance|dancing|twerk|masturbat\w*|squirt\w*|handjob|footjob|titjob|boobjob|rimjob|dildo|vibrator|toy|toys|sex|porn|xxx|erotic|cute|pretty|gorgeous|beautiful|uncensored|censored|sub|eng|raw|new|old|top|best|viral|trending|bonus|extra|vip|premium|pack|set|collection|archive|video|videos|photo|photos|image|images|gif|gallery|post|update)$/i;
+
+function parseWatchCategoriesFromPostText(rawText) {
+  const text = String(rawText || "");
+  const lines = text.split(/\r?\n/);
+  const creators = [];
+  const rawTagLabels = [];
+  for (const line of lines) {
+    const t = line.trim();
+    if (t.startsWith("👤")) {
+      const body = t.replace(/^👤\s*/, "").trim();
+      for (const c of body.split(",").map((s) => s.trim()).filter((s) => s.length >= 2)) {
+        creators.push(c);
+      }
+    } else if (t.startsWith("🏷")) {
+      const body = t.replace(/^🏷\s*/, "").replace(/\(\+\d+\)\s*$/, "").trim();
+      for (const part of body.split("·").map((s) => s.trim()).filter(Boolean)) {
+        rawTagLabels.push(part);
+      }
+    }
+  }
+  const latinTags = [];
+  for (const tag of rawTagLabels) {
+    if (tag.length < 2 || WATCH_NOISE_RE.test(tag)) continue;
+    const hasLatin = /[A-Za-z]/.test(tag);
+    const hasNonLatin = /[\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u4E00-\u9FFF\uAC00-\uD7AF]/.test(tag);
+    if (hasLatin && !hasNonLatin) latinTags.push(tag);
+  }
+  const groups = [];
+  const memberRaw = [];
+  for (const tag of latinTags) {
+    const isAllCaps = tag.length >= 2 && tag === tag.toUpperCase() && /[A-Z]/.test(tag);
+    if (KNOWN_KPOP_GROUPS_RE.test(tag) || isAllCaps) {
+      groups.push(tag);
+    } else {
+      memberRaw.push(tag);
+    }
+  }
+  // Pair stage name + full/real name as "Stage · Real Name" (e.g. "Giselle · Uchinaga Eri").
+  const members = [];
+  const used = new Set();
+  for (let i = 0; i < memberRaw.length; i++) {
+    if (used.has(i)) continue;
+    const cur = memberRaw[i];
+    const isSingle = !/\s/.test(cur);
+    const next = memberRaw[i + 1];
+    if (isSingle && next && !used.has(i + 1) && /\s/.test(next)) {
+      members.push(`${cur} · ${next}`);
+      used.add(i);
+      used.add(i + 1);
+    } else {
+      members.push(cur);
+      used.add(i);
+    }
+  }
+  return {
+    groups: normalizeWatchList(groups),
+    members: normalizeWatchList(members),
+    creators: normalizeWatchList(creators),
+  };
+}
+
+function isWatchItemSelected(entry, prefs) {
+  const flatSet = new Set(Array.isArray(prefs.watchlist) ? prefs.watchlist.map((s) => s.toLowerCase()) : []);
+  const parts = splitAliasEntry(entry);
+  if (parts.length === 0) return false;
+  return parts.some((p) => flatSet.has(p));
+}
+
+function buildWatchPickerKeyboard(cats, prefs) {
+  const rows = [];
+  let idx = 0;
+  const pushSection = (header, items) => {
+    if (!items || items.length === 0) return;
+    rows.push([{ text: header, callback_data: "noop" }]);
+    for (const item of items) {
+      const checked = isWatchItemSelected(item, prefs);
+      rows.push([{ text: `${checked ? "✅" : "⬜"} ${item}`, callback_data: `wt:${idx}` }]);
+      idx++;
+    }
+  };
+  pushSection("👥 Grup", cats.groups);
+  pushSection("👤 Member", cats.members);
+  pushSection("🎨 Kreator", cats.creators);
+  rows.push([
+    { text: "💾 Simpan Pilihan", callback_data: "ws" },
+    { text: "✖ Tutup", callback_data: "del" },
+  ]);
+  return rows;
+}
+
+function formatGroupedTagsText(prefs) {
+  const modeLabel = prefs.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan";
+  const unpubLabel = prefs.hideUnpublic ? "Disembunyikan" : "Ditampilkan";
+  const g = prefs.watchGroups || [];
+  const m = prefs.watchMembers || [];
+  const c = prefs.watchCreators || [];
+  const lines = [
+    "<b>━━━ 📋 Watchlist Aktif ━━━</b>",
+    `Mode: <b>${modeLabel}</b> · Unpublik: <b>${unpubLabel}</b>`,
+    "",
+  ];
+  const renderSection = (icon, title, list) => {
+    lines.push(`${icon} <b>${title} (${list.length})</b>`);
+    if (list.length === 0) {
+      lines.push("  <i>kosong</i>");
+    } else {
+      for (const item of list) lines.push(`  • ${escapeHtml(item)}`);
+    }
+    lines.push("");
+  };
+  renderSection("👥", "Grup", g);
+  renderSection("👤", "Member", m);
+  renderSection("🎨", "Kreator", c);
+  return lines.join("\n").trim();
+}
+
+function extractAlbumRangeFromMarkup(replyMarkup) {
+  const rows = replyMarkup?.inline_keyboard || [];
+  for (const row of rows) {
+    for (const btn of row || []) {
+      const cb = String(btn?.callback_data || "");
+      if (cb.startsWith("sva:")) {
+        const [, firstStr, countStr] = cb.split(":");
+        const firstId = parseInt(firstStr || "", 10);
+        const count = Math.max(1, Math.min(100, parseInt(countStr || "1", 10) || 1));
+        if (Number.isFinite(firstId) && firstId > 0) return { firstId, count };
+      }
+    }
+  }
+  return null;
+}
+
+function parsePickerStateFromMarkup(replyMarkup) {
+  const rows = replyMarkup?.inline_keyboard || [];
+  let section = "";
+  const items = [];
+  for (const row of rows) {
+    for (const btn of row || []) {
+      const cb = String(btn?.callback_data || "");
+      const txt = String(btn?.text || "").trim();
+      if (cb === "noop") {
+        if (txt.includes("Grup")) section = "groups";
+        else if (txt.includes("Member")) section = "members";
+        else if (txt.includes("Kreator")) section = "creators";
+      } else if (cb.startsWith("wt:") && section) {
+        const checked = txt.startsWith("✅");
+        const label = txt.replace(/^[✅⬜]\s*/, "").trim();
+        if (label) items.push({ section, label, checked });
+      }
+    }
+  }
+  return items;
 }
 
 async function loadNotifierState(env) {
@@ -402,37 +622,174 @@ export default {
             await answer(`Gagal simpan album: ${cp?.description || "cek akses admin bot"}`, true);
           }
         }
-      } else if (data.startsWith("wp:")) {
-        const names = data
-          .slice(3)
-          .split("|")
-          .map((s) => s.trim())
-          .filter((s) => s.length >= 2);
-        if (names.length === 0) {
-          await answer("Daftar aktor kosong.", true);
+      } else if (data === "wopen" || data.startsWith("wp:")) {
+        const targetDm = cq.from?.id || cqChat?.id;
+        const sourceText = cqMsg?.reply_to_message?.caption || cqMsg?.reply_to_message?.text || cqMsg?.caption || cqMsg?.text || "";
+        const cats = data === "wopen"
+          ? parseWatchCategoriesFromPostText(sourceText)
+          : {
+              groups: [],
+              members: data.slice(3).split("|").map((s) => s.trim()).filter((s) => s.length >= 2),
+              creators: [],
+            };
+        const total = cats.groups.length + cats.members.length + cats.creators.length;
+        if (total === 0) {
+          await answer("Tidak ada tag grup/member/kreator yang terdeteksi pada post ini.", true);
         } else {
-          const rows = names.map((n) => {
-            const cb = `wl:${n.toLowerCase()}`;
-            return [{ text: `⭐ ${n}`, callback_data: cb.slice(0, 64) }];
-          });
-          const allCb = `wla:${names.map((n) => n.toLowerCase()).join("|")}`;
-          if (allCb.length <= 64) {
-            rows.push([{ text: "⭐ Watch Semua", callback_data: allCb }]);
+          const prefs = await loadPrefs(env);
+          let replyToCopiedId = undefined;
+          const albumRange = extractAlbumRangeFromMarkup(cqMsg?.reply_markup);
+          if (cqChat?.id && targetDm) {
+            if (albumRange) {
+              const ids = Array.from({ length: albumRange.count }, (_, i) => albumRange.firstId + i);
+              const cpAlbum = await tgCall(token, "copyMessages", {
+                chat_id: targetDm,
+                from_chat_id: cqChat.id,
+                message_ids: ids,
+              });
+              if (cpAlbum?.ok && Array.isArray(cpAlbum.result) && cpAlbum.result[0]?.message_id) {
+                replyToCopiedId = cpAlbum.result[0].message_id;
+              }
+            } else if (cqMsg?.message_id) {
+              const cpSingle = await tgCall(token, "copyMessage", {
+                chat_id: targetDm,
+                from_chat_id: cqChat.id,
+                message_id: cqMsg.message_id,
+              });
+              if (cpSingle?.ok && cpSingle.result?.message_id) {
+                replyToCopiedId = cpSingle.result.message_id;
+              }
+            }
           }
-          rows.push([{ text: "✖ Tutup", callback_data: "del" }]);
-          const targetDm = cq.from?.id || cqChat?.id;
+          const kb = buildWatchPickerKeyboard(cats, prefs);
           const sent = await tgCall(token, "sendMessage", {
             chat_id: targetDm,
-            text: "<b>⭐ Pilih Aktor / Idol untuk ditambahkan ke Watchlist:</b>",
+            text: [
+              "<b>⭐ Watch Picker</b>",
+              "Centang beberapa item lalu klik <b>💾 Simpan Pilihan</b>.",
+              "<i>(Item bertanda ✅ sudah ada di watchlist)</i>",
+            ].join("\n"),
             parse_mode: "HTML",
-            reply_markup: { inline_keyboard: rows },
+            ...(replyToCopiedId
+              ? { reply_parameters: { message_id: replyToCopiedId, allow_sending_without_reply: true } }
+              : {}),
+            reply_markup: { inline_keyboard: kb },
           });
           if (sent?.ok) {
-            await answer("👆 Pilih aktor yang mau di-watch di DM @ScrollFapRadarBot!");
+            await answer("👆 Watch Picker dibuka di DM @ScrollFapRadarBot!");
           } else {
-            await answer(`Mulai DM @ScrollFapRadarBot dulu lalu coba lagi.`, true);
+            await answer("Mulai DM @ScrollFapRadarBot dulu lalu coba lagi.", true);
           }
         }
+      } else if (data.startsWith("wt:")) {
+        const rows = cqMsg?.reply_markup?.inline_keyboard;
+        if (Array.isArray(rows) && cqChat?.id && cqMsg?.message_id) {
+          const nextRows = rows.map((row) =>
+            row.map((btn) => {
+              if (btn.callback_data !== data) return btn;
+              const isChecked = String(btn.text || "").startsWith("✅");
+              const label = String(btn.text || "").replace(/^[✅⬜]\s*/, "");
+              return { ...btn, text: `${isChecked ? "⬜" : "✅"} ${label}` };
+            }),
+          );
+          await tgCall(token, "editMessageReplyMarkup", {
+            chat_id: cqChat.id,
+            message_id: cqMsg.message_id,
+            reply_markup: { inline_keyboard: nextRows },
+          });
+          await answer("");
+        } else {
+          await answer("Tombol tidak ditemukan.", true);
+        }
+      } else if (data === "ws") {
+        const items = parsePickerStateFromMarkup(cqMsg?.reply_markup);
+        if (items.length === 0) {
+          await answer("Daftar pilihan kosong.", true);
+        } else {
+          const prefs = await loadPrefs(env);
+          const mapKey = {
+            groups: "watchGroups",
+            members: "watchMembers",
+            creators: "watchCreators",
+          };
+          const sectionLabel = {
+            groups: "Grup",
+            members: "Member",
+            creators: "Kreator",
+          };
+          const added = [];
+          const removed = [];
+          for (const it of items) {
+            const k = mapKey[it.section];
+            const list = Array.isArray(prefs[k]) ? [...prefs[k]] : [];
+            const itemNorm = it.label.toLowerCase();
+            const itemParts = splitAliasEntry(it.label);
+            const matchIdx = list.findIndex((x) => {
+              const xn = x.toLowerCase();
+              if (xn === itemNorm) return true;
+              const xParts = splitAliasEntry(x);
+              return itemParts.some((p) => xParts.includes(p));
+            });
+            if (it.checked && matchIdx === -1) {
+              list.push(it.label);
+              added.push(`${it.label} (${sectionLabel[it.section]})`);
+            } else if (!it.checked && matchIdx !== -1) {
+              list.splice(matchIdx, 1);
+              removed.push(`${it.label} (${sectionLabel[it.section]})`);
+            }
+            prefs[k] = normalizeWatchList(list);
+          }
+          prefs.watchlist = buildFlatWatchlist(prefs.watchGroups, prefs.watchMembers, prefs.watchCreators);
+          const changed = added.length > 0 || removed.length > 0;
+          const saved = changed ? await savePrefs(env, prefs) : true;
+          if (!saved) {
+            await answer("Gagal menyimpan RADAR_PREFS.", true);
+          } else {
+            const summary = ["<b>✅ Watchlist diperbarui!</b>"];
+            if (added.length > 0) summary.push(`➕ Ditambah: ${escapeHtml(added.join(", "))}`);
+            if (removed.length > 0) summary.push(`➖ Dihapus: ${escapeHtml(removed.join(", "))}`);
+            if (!changed) summary.push("<i>Tidak ada perubahan.</i>");
+            summary.push("", formatGroupedTagsText(prefs));
+            await tgCall(token, "editMessageText", {
+              chat_id: cqChat.id,
+              message_id: cqMsg.message_id,
+              text: summary.join("\n"),
+              parse_mode: "HTML",
+              disable_web_page_preview: true,
+              reply_markup: {
+                inline_keyboard: [[
+                  { text: "↩️ Pilih Lagi", callback_data: "wr" },
+                  { text: "✖ Tutup", callback_data: "del" },
+                ]],
+              },
+            });
+            await answer(changed ? "✅ Watchlist disimpan!" : "Tidak ada perubahan.");
+          }
+        }
+      } else if (data === "wr") {
+        const srcText = cqMsg?.reply_to_message?.caption || cqMsg?.reply_to_message?.text || "";
+        const cats = parseWatchCategoriesFromPostText(srcText);
+        const total = cats.groups.length + cats.members.length + cats.creators.length;
+        if (total === 0) {
+          await answer("Data media sumber tidak ditemukan.", true);
+        } else {
+          const prefs = await loadPrefs(env);
+          const kb = buildWatchPickerKeyboard(cats, prefs);
+          await tgCall(token, "editMessageText", {
+            chat_id: cqChat.id,
+            message_id: cqMsg.message_id,
+            text: [
+              "<b>⭐ Watch Picker</b>",
+              "Centang beberapa item lalu klik <b>💾 Simpan Pilihan</b>.",
+              "<i>(Item bertanda ✅ sudah ada di watchlist)</i>",
+            ].join("\n"),
+            parse_mode: "HTML",
+            reply_markup: { inline_keyboard: kb },
+          });
+          await answer("Kembali ke pilihan.");
+        }
+      } else if (data === "noop") {
+        await answer("Pilih item di bawah label ini.");
       } else if (data.startsWith("wla:")) {
         const additions = data
           .slice(4)
@@ -443,15 +800,19 @@ export default {
           await answer("Daftar tidak valid.", true);
         } else {
           const prefs = await loadPrefs(env);
-          const set = new Set(prefs.watchlist || []);
           let addedCount = 0;
           for (const a of additions) {
-            if (!set.has(a)) {
-              set.add(a);
+            const exists = (prefs.watchlist || []).includes(a);
+            if (!exists) {
+              if (KNOWN_KPOP_GROUPS_RE.test(a)) {
+                prefs.watchGroups = normalizeWatchList([...(prefs.watchGroups || []), a]);
+              } else {
+                prefs.watchMembers = normalizeWatchList([...(prefs.watchMembers || []), a]);
+              }
               addedCount++;
             }
           }
-          prefs.watchlist = [...set];
+          prefs.watchlist = buildFlatWatchlist(prefs.watchGroups, prefs.watchMembers, prefs.watchCreators);
           const saved = addedCount === 0 ? true : await savePrefs(env, prefs);
           await answer(
             !saved
@@ -473,10 +834,15 @@ export default {
           await answer("Tag tidak valid.", true);
         } else {
           const prefs = await loadPrefs(env);
-          const set = new Set(prefs.watchlist || []);
-          const already = set.has(term);
-          if (!already) set.add(term);
-          prefs.watchlist = [...set];
+          const already = (prefs.watchlist || []).includes(term);
+          if (!already) {
+            if (KNOWN_KPOP_GROUPS_RE.test(term)) {
+              prefs.watchGroups = normalizeWatchList([...(prefs.watchGroups || []), term]);
+            } else {
+              prefs.watchMembers = normalizeWatchList([...(prefs.watchMembers || []), term]);
+            }
+            prefs.watchlist = buildFlatWatchlist(prefs.watchGroups, prefs.watchMembers, prefs.watchCreators);
+          }
           const saved = already ? true : await savePrefs(env, prefs);
           await answer(
             !saved
@@ -569,10 +935,15 @@ export default {
           reply = "⚠️ Tag tidak valid.";
         } else {
           const prefs = await loadPrefs(env);
-          const set = new Set(prefs.watchlist || []);
-          const already = set.has(term);
-          if (!already) set.add(term);
-          prefs.watchlist = [...set];
+          const already = (prefs.watchlist || []).includes(term);
+          if (!already) {
+            if (KNOWN_KPOP_GROUPS_RE.test(term)) {
+              prefs.watchGroups = normalizeWatchList([...(prefs.watchGroups || []), term]);
+            } else {
+              prefs.watchMembers = normalizeWatchList([...(prefs.watchMembers || []), term]);
+            }
+            prefs.watchlist = buildFlatWatchlist(prefs.watchGroups, prefs.watchMembers, prefs.watchCreators);
+          }
           const saved = already ? true : await savePrefs(env, prefs);
           reply = !saved
             ? "⚠️ Gagal menyimpan <code>RADAR_PREFS</code>."
@@ -596,12 +967,7 @@ export default {
       }
     } else if (cmd === "tags" || cmd === "watchlist") {
       const prefs = await loadPrefs(env);
-      const wl = prefs.watchlist || [];
-      reply = [
-        `Mode: <b>${prefs.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan"}</b>`,
-        `Unpublik: <b>${prefs.hideUnpublic ? "Disembunyikan" : "Ditampilkan"}</b>`,
-        `Watchlist (${wl.length}): ${wl.length ? escapeHtml(wl.join(", ")) : "<i>kosong</i>"}`,
-      ].join("\n");
+      reply = formatGroupedTagsText(prefs);
     } else if (cmd === "watch" || cmd === "addtag") {
       const additions = arg
         .split(",")
@@ -611,14 +977,18 @@ export default {
         reply = "Contoh: <code>/watch chaewon, minju</code>";
       } else {
         const prefs = await loadPrefs(env);
-        const set = new Set(prefs.watchlist || []);
-        for (const a of additions) set.add(a);
-        prefs.watchlist = [...set];
+        for (const a of additions) {
+          const isAllCaps = a.length >= 2 && a === a.toUpperCase() && /[A-Z]/.test(a);
+          if (KNOWN_KPOP_GROUPS_RE.test(a) || isAllCaps) {
+            prefs.watchGroups = normalizeWatchList([...(prefs.watchGroups || []), a]);
+          } else {
+            prefs.watchMembers = normalizeWatchList([...(prefs.watchMembers || []), a]);
+          }
+        }
+        prefs.watchlist = buildFlatWatchlist(prefs.watchGroups, prefs.watchMembers, prefs.watchCreators);
         const saved = await savePrefs(env, prefs);
         reply = saved
-          ? `✅ Watchlist diperbarui (${prefs.watchlist.length}):\n${escapeHtml(prefs.watchlist.join(", "))}\n\nMode: <b>${
-              prefs.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan"
-            }</b>`
+          ? `✅ Watchlist diperbarui!\n\n${formatGroupedTagsText(prefs)}`
           : "⚠️ Gagal menyimpan ke GitHub Variable <code>RADAR_PREFS</code> (cek izin <code>GH_TOKEN</code>).";
       }
     } else if (cmd === "unwatch" || cmd === "deltag") {
@@ -632,12 +1002,18 @@ export default {
         reply = "Contoh: <code>/unwatch chaewon</code>";
       } else {
         const prefs = await loadPrefs(env);
-        prefs.watchlist = (prefs.watchlist || []).filter((s) => !removals.has(s.toLowerCase()));
+        const filterOut = (list) =>
+          (Array.isArray(list) ? list : []).filter((entry) => {
+            const parts = splitAliasEntry(entry);
+            return !removals.has(entry.toLowerCase()) && !parts.some((p) => removals.has(p));
+          });
+        prefs.watchGroups = filterOut(prefs.watchGroups);
+        prefs.watchMembers = filterOut(prefs.watchMembers);
+        prefs.watchCreators = filterOut(prefs.watchCreators);
+        prefs.watchlist = buildFlatWatchlist(prefs.watchGroups, prefs.watchMembers, prefs.watchCreators);
         const saved = await savePrefs(env, prefs);
         reply = saved
-          ? `🗑 Watchlist sekarang (${prefs.watchlist.length}): ${
-              prefs.watchlist.length ? escapeHtml(prefs.watchlist.join(", ")) : "<i>kosong</i>"
-            }`
+          ? `🗑 Watchlist diperbarui!\n\n${formatGroupedTagsText(prefs)}`
           : "⚠️ Gagal menyimpan ke GitHub Variable <code>RADAR_PREFS</code> (cek izin <code>GH_TOKEN</code>).";
       }
     } else if (cmd === "mode") {

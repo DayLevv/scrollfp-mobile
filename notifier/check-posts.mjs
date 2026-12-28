@@ -97,6 +97,28 @@ function buildTelegramApi(rawToken, rawChatId) {
   return { token, chatId, baseApi: `https://api.telegram.org/bot${token}` };
 }
 
+function buildFlatWatchlistFromPrefs(extPrefs) {
+  const out = new Set();
+  const addTerm = (raw) => {
+    const s = String(raw || "").trim().toLowerCase();
+    if (!s) return;
+    if (s.includes("·")) {
+      for (const part of s.split("·")) {
+        const p = part.trim();
+        if (p.length >= 2) out.add(p);
+      }
+    } else if (s.length >= 2) {
+      out.add(s);
+    }
+  };
+  for (const key of ["watchlist", "watchGroups", "watchMembers", "watchCreators"]) {
+    if (Array.isArray(extPrefs[key])) {
+      for (const item of extPrefs[key]) addTerm(item);
+    }
+  }
+  return [...out];
+}
+
 function isTokenAuthError(status, description = "") {
   return status === 401 || status === 404 || /unauthorized|not found|invalid token/i.test(String(description));
 }
@@ -1425,22 +1447,8 @@ export function buildPostReplyMarkup(post, { noButton = false, includeActions = 
         : "sv";
     const actionRow = [{ text: albumRange ? "❤️ Simpan Album" : "❤️ Simpan", callback_data: saveCb }];
     const actorTerms = pickActorTermsForWatch(post);
-    if (actorTerms.length === 1) {
-      const term = actorTerms[0];
-      const cbData = `wl:${term.toLowerCase()}`;
-      if (Buffer.byteLength(cbData, "utf8") <= 64) {
-        const shortTerm = term.length > 14 ? term.slice(0, 13) + "…" : term;
-        actionRow.push({ text: `⭐ Watch: ${shortTerm}`, callback_data: cbData });
-      }
-    } else if (actorTerms.length >= 2) {
-      const packed = packWatchPickerCallback(actorTerms);
-      if (packed.length === 1) {
-        const term = packed[0];
-        const shortTerm = term.length > 14 ? term.slice(0, 13) + "…" : term;
-        actionRow.push({ text: `⭐ Watch: ${shortTerm}`, callback_data: `wl:${term.toLowerCase()}` });
-      } else if (packed.length >= 2) {
-        actionRow.push({ text: `⭐ Watch (${packed.length})`, callback_data: `wp:${packed.join("|")}` });
-      }
+    if (actorTerms.length >= 1) {
+      actionRow.push({ text: "⭐ Watch", callback_data: "wopen" });
     }
     const host = String(post?.host || "").toLowerCase();
     const hostSlug = host.includes("idolfake") ? "fk" : host.includes("idolfap") ? "if" : host.slice(0, 12);
@@ -1969,8 +1977,13 @@ async function run() {
       const extPrefs = JSON.parse(process.env.RADAR_PREFS);
       if (extPrefs && typeof extPrefs === "object") {
         if (extPrefs.mode === "filter" || extPrefs.mode === "all") state.mode = extPrefs.mode;
-        if (Array.isArray(extPrefs.watchlist)) {
-          state.watchlist = extPrefs.watchlist.map((s) => String(s).trim().toLowerCase()).filter(Boolean);
+        if (
+          Array.isArray(extPrefs.watchlist) ||
+          Array.isArray(extPrefs.watchGroups) ||
+          Array.isArray(extPrefs.watchMembers) ||
+          Array.isArray(extPrefs.watchCreators)
+        ) {
+          state.watchlist = buildFlatWatchlistFromPrefs(extPrefs);
         }
         if (typeof extPrefs.hideUnpublic === "boolean") {
           state.hideUnpublic = extPrefs.hideUnpublic;
