@@ -39,6 +39,7 @@ function parseArgs(argv) {
     syncHomepage: process.env.SYNC_HOMEPAGE === "true",
     testAlert: process.env.TEST_ALERT === "true",
     reportChatId: String(process.env.REPORT_CHAT_ID || "").trim().replace(/\s+/g, ""),
+    refreshPost: String(process.env.REFRESH_POST || "").trim(),
     fixtures: {},
   };
   for (let i = 0; i < argv.length; i++) {
@@ -51,6 +52,7 @@ function parseArgs(argv) {
     else if (a === "--sync-homepage") args.syncHomepage = true;
     else if (a === "--test-alert") args.testAlert = true;
     else if (a === "--report-chat-id" && argv[i + 1]) args.reportChatId = argv[++i];
+    else if (a === "--refresh-post" && argv[i + 1]) args.refreshPost = argv[++i];
     else if (a === "--fixture" && argv[i + 1]) {
       const pair = argv[++i];
       const eq = pair.indexOf("=");
@@ -1187,11 +1189,44 @@ async function prepareVideoPayload(videoUrl, referer, cookie) {
   return { ok: true, ...processed };
 }
 
+function pickWatchTermForButton(post) {
+  const rawTags = Array.isArray(post?.tags) ? post.tags : [];
+  const author = rawTags.find((t) => t && typeof t === "object" && t.isAuthor && t.label);
+  const firstTag = rawTags.find((t) => (typeof t === "string" ? t.trim() : t?.label));
+  const candidate = author?.label || (typeof firstTag === "string" ? firstTag : firstTag?.label) || "";
+  const clean = String(candidate).trim().toLowerCase().replace(/[:\r\n]/g, " ").trim();
+  if (clean.length < 2) return "";
+  if (Buffer.byteLength(`wl:${clean}`, "utf8") <= 64) return clean;
+  return "";
+}
+
+function buildPostReplyMarkup(post, { noButton = false, includeActions = true } = {}) {
+  const hasUrl = /^https?:\/\//i.test(post?.detail_url || "");
+  if (noButton) return undefined;
+  const rows = [];
+  if (hasUrl) {
+    rows.push([{ text: "↗️ Buka Postingan", url: post.detail_url }]);
+  }
+  if (includeActions) {
+    const actionRow = [{ text: "❤️ Simpan", callback_data: "sv" }];
+    const watchTerm = pickWatchTermForButton(post);
+    if (watchTerm) {
+      actionRow.push({ text: "⭐ Watch", callback_data: `wl:${watchTerm}` });
+    }
+    const host = String(post?.host || "").toLowerCase();
+    const hostSlug = host.includes("idolfake") ? "fk" : host.includes("idolfap") ? "if" : host.slice(0, 12);
+    const rfData = `rf:${hostSlug}:${String(post?.id || "")}`;
+    if (post?.id && Buffer.byteLength(rfData, "utf8") <= 64) {
+      actionRow.push({ text: "🔄 Refresh", callback_data: rfData });
+    }
+    rows.push(actionRow);
+  }
+  return rows.length > 0 ? { inline_keyboard: rows } : undefined;
+}
+
 async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie = "", cache = null) {
   const hasButton = /^https?:\/\//i.test(post.detail_url || "");
-  const replyMarkup = hasButton
-    ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
-    : undefined;
+  const replyMarkup = buildPostReplyMarkup(post, { noButton: false, includeActions: true });
   const referer = post.detail_url || `https://${post.host}/`;
   const videoUrl = String(post.video_url || "").trim();
   const nonHlsVideos = (
@@ -1703,6 +1738,10 @@ async function run() {
   const rawAlertBot = buildTelegramApi(process.env.TG_ALERT_BOT_TOKEN, process.env.TG_ALERT_CHAT_ID);
   const alertBot = rawAlertBot || radarBot;
   const alertDedicated = Boolean(rawAlertBot && radarBot && rawAlertBot.token !== radarBot.token);
+  const favoritChatId = String(process.env.TG_FAVORIT_CHAT_ID || "").trim().replace(/\s+/g, "");
+  const favoritBot = favoritChatId
+    ? buildTelegramApi(process.env.TG_FAVORIT_BOT_TOKEN || radarBot?.token, favoritChatId)
+    : null;
   const canSendTg = !args.dryRun && Boolean(radarBot || alertBot);
 
   if (args.testAlert) {
@@ -1748,8 +1787,41 @@ async function run() {
   const totalSentByHost = {};
   const listingStatsByKey = new Map();
   if (!Array.isArray(state.pendingStatsUpdates)) state.pendingStatsUpdates = [];
+  if (!Array.isArray(state.trackedLocked)) state.trackedLocked = [];
   if (!state.sentIdsByChat || typeof state.sentIdsByChat !== "object") state.sentIdsByChat = {};
   const MAX_SENT_PER_CHAT = 600;
+  const MAX_TRACKED_LOCKED = 60;
+  const LOCK_RECHECK_INTERVAL_MS = 30 * 60 * 1000;
+  const LOCK_EXPIRE_MS = 14 * 24 * 3600 * 1000;
+  const LOCK_CHECK_LIMIT = 5;
+  const resolveTargetTokenSlug = (tgt, siteSlug) => {
+    if (favoritBot && tgt.chatId === favoritBot.chatId && tgt.token === favoritBot.token) return "favorit";
+    return tgt.token === radarBot?.token ? "radar" : siteSlug;
+  };
+  const resolveBotBySlug = (tokenSlug, chatId) => {
+    const tok =
+      tokenSlug === "radar"
+        ? radarBot?.token
+        : tokenSlug === "favorit"
+          ? process.env.TG_FAVORIT_BOT_TOKEN || radarBot?.token
+          : process.env[`TG_${tokenSlug}_BOT_TOKEN`] || radarBot?.token;
+    return buildTelegramApi(tok, chatId);
+  };
+  const trackLockedPost = (post) => {
+    if (!post?.detail_url || (post.status !== "locked" && post.status !== "unpublic")) return;
+    const key = `${post.host.toLowerCase()}:${post.id}`;
+    if (state.trackedLocked.some((x) => `${x.host}:${x.id}` === key)) return;
+    state.trackedLocked.unshift({
+      host: post.host.toLowerCase(),
+      id: post.id,
+      status: post.status,
+      detail_url: post.detail_url,
+      title: post.title || post.id,
+      addedAt: Date.now(),
+      lastCheckedAt: Date.now(),
+    });
+    if (state.trackedLocked.length > MAX_TRACKED_LOCKED) state.trackedLocked.length = MAX_TRACKED_LOCKED;
+  };
   const hasSentToChat = (chatId, host, postId) => {
     const arr = state.sentIdsByChat[String(chatId)];
     return Array.isArray(arr) && arr.includes(`${host}:${postId}`);
@@ -1954,9 +2026,18 @@ async function run() {
           let lastMode = "";
           const postCache = {};
           const sentTargets = [];
-          const pendingTargets = args.syncHomepage
+          const baseTargets = args.syncHomepage
             ? siteTargets.filter((t) => !hasSentToChat(t.chatId, host, post.id))
             : siteTargets;
+          const pendingTargets = [...baseTargets];
+          if (
+            favoritBot &&
+            matchedTags.length > 0 &&
+            !pendingTargets.some((t) => t.chatId === favoritBot.chatId && t.token === favoritBot.token) &&
+            !hasSentToChat(favoritBot.chatId, host, post.id)
+          ) {
+            pendingTargets.push(favoritBot);
+          }
           if (pendingTargets.length === 0) {
             console.log(`[skip-dup] ${host} #${post.id} sudah ada di semua channel`);
             continue;
@@ -1970,7 +2051,7 @@ async function run() {
             if (res.messageId) {
               sentTargets.push({
                 chatId: tgt.chatId,
-                tokenSlug: tgt.token === radarBot?.token ? "radar" : siteSlug,
+                tokenSlug: resolveTargetTokenSlug(tgt, siteSlug),
                 messageId: res.messageId,
                 isCaption: Boolean(res.isCaption),
                 includeLink: Boolean(res.includeLink),
@@ -1978,12 +2059,14 @@ async function run() {
               });
             }
           }
+          trackLockedPost(post);
           if (sentTargets.length > 0 && post.detail_url) {
             state.pendingStatsUpdates.push({
               host,
               id: post.id,
               detail_url: post.detail_url,
               sentAt: Date.now(),
+              statsStage: 0,
               matchedTags,
               post: {
                 id: post.id,
@@ -2000,12 +2083,12 @@ async function run() {
               },
               targets: sentTargets,
             });
-            if (state.pendingStatsUpdates.length > 60) {
-              state.pendingStatsUpdates = state.pendingStatsUpdates.slice(-60);
+            if (state.pendingStatsUpdates.length > 80) {
+              state.pendingStatsUpdates = state.pendingStatsUpdates.slice(-80);
             }
           }
           sentCount++;
-          console.log(`[sent:${lastMode}] ${host} #${post.id} [${post.status}] ${post.title} (${siteTargets.length} channel)`);
+          console.log(`[sent:${lastMode}] ${host} #${post.id} [${post.status}] ${post.title} (${pendingTargets.length} channel)`);
         } catch (err) {
           console.error(`[tg-error] ${host} #${post.id}:`, err.message);
           if (alertBot && alertBot.token !== radarBot.token) {
@@ -2041,23 +2124,101 @@ async function run() {
     console.log(`[done] ${host}: ${sentCount} notif dikirim, seen=${dedupSeen.length}`);
   }
 
-  // Edit previously sent messages ~20 minutes later with updated rating & likes (no repost!).
-  const STATS_DELAY_MS = 20 * 60 * 1000;
-  const STATS_EXPIRE_MS = 3 * 3600 * 1000;
+  // Check tracked locked/unpublic posts for status transitions -> public (UNLOCK!).
+  if (canSendTg && state.trackedLocked.length > 0) {
+    const nowMs = Date.now();
+    const keepLocked = [];
+    let checked = 0;
+    for (const item of state.trackedLocked) {
+      if (nowMs - Number(item.addedAt || 0) > LOCK_EXPIRE_MS) continue;
+      if (checked >= LOCK_CHECK_LIMIT || nowMs - Number(item.lastCheckedAt || 0) < LOCK_RECHECK_INTERVAL_MS) {
+        keepLocked.push(item);
+        continue;
+      }
+      checked++;
+      item.lastCheckedAt = nowMs;
+      try {
+        const siteCfg = config.sites.find((s) => s.host.toLowerCase() === item.host);
+        if (!siteCfg) {
+          keepLocked.push(item);
+          continue;
+        }
+        const cookie = siteCfg.cookieEnv ? String(process.env[siteCfg.cookieEnv] || "").trim() : "";
+        const dRes = await fetchPage(item.detail_url, { cookie, referer: `https://${item.host}/` });
+        if (!dRes.ok) {
+          keepLocked.push(item);
+          continue;
+        }
+        const basePost = {
+          id: item.id,
+          host: item.host,
+          title: item.title || item.id,
+          detail_url: item.detail_url,
+          status: item.status,
+          tags: [],
+        };
+        const enriched = enrichPostFromDetail(basePost, dRes.html, dRes.finalUrl, dRes.status);
+        if (enriched.status !== "public") {
+          item.status = enriched.status;
+          keepLocked.push(item);
+          continue;
+        }
+        // Unlocked! Notify site targets + favoritBot (if watchlist matches).
+        const { notify, matchedTags } = shouldNotifyPost(enriched, prefs);
+        if (!notify) continue;
+        const siteSlug = item.host.split(".")[0].replace(/[^a-z0-9]/gi, "").toUpperCase();
+        const siteChatId = String(process.env[`TG_${siteSlug}_CHAT_ID`] || "").trim().replace(/\s+/g, "");
+        const siteBotToken = String(process.env[`TG_${siteSlug}_BOT_TOKEN`] || "").trim();
+        const siteSpecificBot = siteChatId || siteBotToken
+          ? buildTelegramApi(siteBotToken || radarBot?.token, siteChatId || radarBot?.chatId)
+          : null;
+        const unlockTargets = [];
+        if (siteSpecificBot) unlockTargets.push(siteSpecificBot);
+        if (radarBot && (!siteSpecificBot || siteSpecificBot.chatId !== radarBot.chatId || siteSpecificBot.token !== radarBot.token)) {
+          unlockTargets.push(radarBot);
+        }
+        if (favoritBot && matchedTags.length > 0 && !unlockTargets.some((t) => t.chatId === favoritBot.chatId && t.token === favoritBot.token)) {
+          unlockTargets.push(favoritBot);
+        }
+        enriched.title = `🔓 BARU UNLOCK · ${enriched.title}`;
+        const postCache = {};
+        for (let ti = 0; ti < unlockTargets.length; ti++) {
+          if (ti > 0) await sleep(600);
+          const tgt = unlockTargets[ti];
+          await sendPostNotification(tgt.baseApi, tgt.chatId, enriched, matchedTags, cookie, postCache);
+        }
+        console.log(`[unlocked] ${item.host} #${item.id} (${unlockTargets.length} channel)`);
+      } catch (err) {
+        console.warn(`[warn] lock-recheck ${item.host} #${item.id}:`, err.message);
+        keepLocked.push(item);
+      }
+    }
+    state.trackedLocked = keepLocked;
+  }
+
+  // Edit previously sent messages in 2 stages (+20m and +6h) with updated rating & likes,
+  // or immediately when triggered by the inline "🔄 Refresh" button (REFRESH_POST).
+  const STATS_STAGE1_MS = 20 * 60 * 1000;
+  const STATS_STAGE2_MS = 6 * 3600 * 1000;
+  const STATS_EXPIRE_MS = 24 * 3600 * 1000;
+  const refreshTargetKey = args.refreshPost ? args.refreshPost.toLowerCase() : "";
   if (canSendTg && state.pendingStatsUpdates.length > 0) {
     const nowMs = Date.now();
     const keepPending = [];
     for (const item of state.pendingStatsUpdates) {
+      const key = `${item.host}:${item.id}`;
+      const isManualRefresh = Boolean(refreshTargetKey && key.toLowerCase() === refreshTargetKey);
       const age = nowMs - Number(item.sentAt || 0);
-      if (age > STATS_EXPIRE_MS) continue;
-      if (age < STATS_DELAY_MS) {
+      const stage = Number(item.statsStage || 0);
+      if (!isManualRefresh && age > STATS_EXPIRE_MS) continue;
+      const due = isManualRefresh || (stage === 0 && age >= STATS_STAGE1_MS) || (stage === 1 && age >= STATS_STAGE2_MS);
+      if (!due) {
         keepPending.push(item);
         continue;
       }
-      const key = `${item.host}:${item.id}`;
       let fresh = { ...(listingStatsByKey.get(key) || { rating: "", likes: "" }) };
-      // Homepage cards only show rating; always fetch detail_url when likes (or rating) is missing.
-      if ((!fresh.rating || !fresh.likes) && item.detail_url) {
+      // Homepage cards only show rating; always fetch detail_url when likes (or rating) is missing or on manual refresh.
+      if ((isManualRefresh || !fresh.rating || !fresh.likes) && item.detail_url) {
         try {
           const siteCfg = config.sites.find((s) => s.host.toLowerCase() === item.host);
           const cookie = siteCfg?.cookieEnv ? String(process.env[siteCfg.cookieEnv] || "").trim() : "";
@@ -2080,16 +2241,12 @@ async function run() {
       if (changed) {
         const updatedLabel = `STATS_UPDATED:diperbarui ${formatWibTime(new Date(nowMs)).slice(-12)}`;
         for (const tgt of item.targets || []) {
-          const tok =
-            tgt.tokenSlug === "radar"
-              ? radarBot?.token
-              : process.env[`TG_${tgt.tokenSlug}_BOT_TOKEN`] || radarBot?.token;
-          const bot = buildTelegramApi(tok, tgt.chatId);
+          const bot = resolveBotBySlug(tgt.tokenSlug, tgt.chatId);
           if (!bot || !tgt.messageId) continue;
-          const hasButton = !tgt.noButton && /^https?:\/\//i.test(mergedPost.detail_url || "");
-          const replyMarkup = hasButton
-            ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: mergedPost.detail_url }]] }
-            : undefined;
+          const replyMarkup = buildPostReplyMarkup(mergedPost, {
+            noButton: Boolean(tgt.noButton),
+            includeActions: true,
+          });
           const opts = {
             includeLink: Boolean(tgt.includeLink),
             extraNote: updatedLabel,
@@ -2118,9 +2275,17 @@ async function run() {
           }
           await sleep(400);
         }
-        console.log(`[stats-edited] ${key}: rating=${mergedPost.rating || "-"} likes=${mergedPost.likes || "-"}`);
+        item.post.rating = mergedPost.rating;
+        item.post.likes = mergedPost.likes;
+        console.log(`[stats-edited:s${stage + 1}] ${key}: rating=${mergedPost.rating || "-"} likes=${mergedPost.likes || "-"}`);
       } else {
-        console.log(`[stats-unchanged] ${key}`);
+        console.log(`[stats-unchanged:s${stage + 1}] ${key}`);
+      }
+      if (isManualRefresh) {
+        if (stage < 2 && age <= STATS_EXPIRE_MS) keepPending.push(item);
+      } else if (stage === 0) {
+        item.statsStage = 1;
+        keepPending.push(item);
       }
     }
     state.pendingStatsUpdates = keepPending;

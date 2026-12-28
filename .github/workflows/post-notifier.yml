@@ -25,6 +25,11 @@ on:
         required: false
         type: string
         default: ""
+      refresh_post:
+        description: "Refresh statistik 1 post (format host:id, dari tombol inline Refresh)"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -75,12 +80,15 @@ jobs:
           TG_ALERT_CHAT_ID: ${{ secrets.TG_ALERT_CHAT_ID }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          TG_FAVORIT_CHAT_ID: ${{ secrets.TG_FAVORIT_CHAT_ID }}
+          TG_FAVORIT_BOT_TOKEN: ${{ secrets.TG_FAVORIT_BOT_TOKEN }}
           IDOLFAP_COOKIE: ${{ secrets.IDOLFAP_COOKIE }}
           IDOLFAKE_COOKIE: ${{ secrets.IDOLFAKE_COOKIE }}
           SEND_LATEST: ${{ github.event.inputs.send_latest || 'false' }}
           SYNC_HOMEPAGE: ${{ github.event.inputs.sync_homepage || 'false' }}
           TEST_ALERT: ${{ github.event.inputs.test_alert || 'false' }}
           REPORT_CHAT_ID: ${{ github.event.inputs.report_chat_id || '' }}
+          REFRESH_POST: ${{ github.event.inputs.refresh_post || '' }}
           RADAR_PREFS: ${{ vars.RADAR_PREFS }}
           TG_COMMANDS: ${{ vars.TG_COMMANDS || 'true' }}
         run: node repo/notifier/check-posts.mjs --config repo/notifier/config.json --state state/state.json

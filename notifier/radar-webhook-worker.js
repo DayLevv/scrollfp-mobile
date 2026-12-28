@@ -9,9 +9,12 @@
  * - GH_TOKEN            : Fine-grained GitHub PAT (Variables: Read/Write, Contents: Read)
  * Optional:
  * - TG_CONTROL_CHAT_ID  : Separate control channel/group ID if desired
+ * - TG_SAVE_CHAT_ID     : Target channel ID for inline "❤️ Simpan" button (fallback: TG_CHAT_ID)
+ * - TG_SAVE_BOT_TOKEN   : Bot token for saving if different from Radar bot (must see source chat)
  * - WEBHOOK_SECRET      : Matching secret_token passed to Telegram setWebhook
+ * - SYNC_SECRET         : Secret for GET /api/prefs?secret=... (fallback: WEBHOOK_SECRET)
  *
- * GET /setup?secret=... -> helper endpoint to print setWebhook instructions (does not expose tokens).
+ * GET /api/prefs?secret=... -> read-only JSON { mode, watchlist, hideUnpublic } for Userscript/Extension.
  */
 
 const GH_API_BASE = "https://api.github.com";
@@ -148,9 +151,9 @@ async function isAuthorized(token, targetChatId, controlChatId, msg) {
   return false;
 }
 
-async function dispatchWorkflow(env, inputs = {}) {
+async function dispatchWorkflow(env, inputs = {}, wfOverride = "") {
   if (!env.GH_TOKEN || !env.GH_REPO) return { ok: false, status: 0, error: "GH_TOKEN/GH_REPO belum diset" };
-  const wfFile = env.GH_WORKFLOW || "post-notifier.yml";
+  const wfFile = wfOverride || env.GH_WORKFLOW || "post-notifier.yml";
   const ref = env.GH_REF || "main";
   try {
     const payload = { ref };
@@ -178,6 +181,8 @@ function buildHelpText() {
     "<code>/mode filter</code> — hanya tag/idol",
     "<code>/unpublic on|off</code> — tampil/sembunyikan unpublik",
     "<code>/check</code> — paksa cek website sekarang",
+    "<code>/archive status</code> — cek progres arsip Old Media",
+    "<code>/archive both 2 5</code> — tarik arsip halaman 2–5",
     "<code>/status</code> — cek status site",
     "",
     "<i>⚡ Mode instan aktif (webhook).</i>",
@@ -214,7 +219,45 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     if (request.method === "GET") {
+      if (url.pathname === "/api/prefs") {
+        const expectedSecret = String(env.SYNC_SECRET || env.WEBHOOK_SECRET || "").trim();
+        if (!expectedSecret) {
+          return new Response(JSON.stringify({ ok: false, error: "SYNC_SECRET/WEBHOOK_SECRET belum diset" }), {
+            status: 503,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const authHeader = request.headers.get("Authorization") || "";
+        const bearer = authHeader.toLowerCase().startsWith("bearer ") ? authHeader.slice(7).trim() : "";
+        const provided =
+          url.searchParams.get("secret") || request.headers.get("X-Sync-Secret") || bearer || "";
+        if (provided !== expectedSecret) {
+          return new Response(JSON.stringify({ ok: false, error: "Forbidden" }), {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const prefs = await loadPrefs(env);
+        return new Response(JSON.stringify({ ok: true, ...prefs, updatedAt: new Date().toISOString() }), {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json",
+            "Cache-Control": "no-store",
+            "Access-Control-Allow-Origin": "*",
+          },
+        });
+      }
       return new Response("Scroll Fap Radar Webhook OK", { status: 200 });
+    }
+    if (request.method === "OPTIONS" && url.pathname === "/api/prefs") {
+      return new Response(null, {
+        status: 204,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Access-Control-Allow-Methods": "GET, OPTIONS",
+          "Access-Control-Allow-Headers": "Authorization, X-Sync-Secret",
+        },
+      });
     }
     if (request.method !== "POST") {
       return new Response("Method Not Allowed", { status: 405 });
@@ -237,6 +280,91 @@ export default {
       update = await request.json();
     } catch {
       return new Response("Bad Request", { status: 400 });
+    }
+
+    // Inline keyboard button actions (callback_query)
+    if (update?.callback_query) {
+      const cq = update.callback_query;
+      const cqId = cq.id;
+      const data = String(cq.data || "");
+      const cqMsg = cq.message;
+      const cqChat = cqMsg?.chat;
+      const answer = (text, showAlert = false) =>
+        tgCall(token, "answerCallbackQuery", {
+          callback_query_id: cqId,
+          text: String(text || "").slice(0, 190),
+          show_alert: Boolean(showAlert),
+        });
+
+      const allowedCq = await isAuthorized(token, targetChatId, controlChatId, {
+        chat: cqChat,
+        from: cq.from,
+      });
+      if (!allowedCq) {
+        await answer("Tidak diizinkan.", true);
+        return new Response("ok", { status: 200 });
+      }
+
+      if (data === "sv") {
+        const saveChatId = String(env.TG_SAVE_CHAT_ID || env.TG_CHAT_ID || "").trim();
+        const saveToken = cleanToken(env.TG_SAVE_BOT_TOKEN) || token;
+        if (!saveChatId) {
+          await answer("Set TG_SAVE_CHAT_ID di Worker Cloudflare dulu.", true);
+        } else if (!cqChat?.id || !cqMsg?.message_id) {
+          await answer("Pesan sumber tidak ditemukan.", true);
+        } else {
+          const cp = await tgCall(saveToken, "copyMessage", {
+            chat_id: saveChatId,
+            from_chat_id: cqChat.id,
+            message_id: cqMsg.message_id,
+          });
+          if (cp?.ok) {
+            await answer("❤️ Disimpan ke channel Scroll Fap!");
+          } else {
+            await answer(`Gagal simpan: ${cp?.description || "cek akses admin bot"}`, true);
+          }
+        }
+      } else if (data.startsWith("wl:")) {
+        const term = data.slice(3).trim().toLowerCase();
+        if (term.length < 2) {
+          await answer("Tag tidak valid.", true);
+        } else {
+          const prefs = await loadPrefs(env);
+          const set = new Set(prefs.watchlist || []);
+          const already = set.has(term);
+          if (!already) set.add(term);
+          prefs.watchlist = [...set];
+          const saved = already ? true : await savePrefs(env, prefs);
+          await answer(
+            !saved
+              ? "Gagal menyimpan RADAR_PREFS."
+              : already
+                ? `⭐ "${term}" sudah ada di watchlist.`
+                : `⭐ "${term}" ditambahkan ke watchlist!`,
+            !saved,
+          );
+        }
+      } else if (data.startsWith("rf:")) {
+        const parts = data.split(":");
+        const hostSlug = parts[1] || "";
+        const postId = parts.slice(2).join(":");
+        const host =
+          hostSlug === "fk" ? "idolfake.org" : hostSlug === "if" ? "idolfap.com" : hostSlug;
+        if (!host || !postId) {
+          await answer("ID post tidak valid.", true);
+        } else {
+          const r = await dispatchWorkflow(env, { refresh_post: `${host}:${postId}` });
+          await answer(
+            r.ok
+              ? "🔄 Refresh statistik dipicu (~30–60 dtk)."
+              : `Gagal memicu refresh (HTTP ${r.status || "?"}).`,
+            !r.ok,
+          );
+        }
+      } else {
+        await answer("Aksi tidak dikenal.");
+      }
+      return new Response("ok", { status: 200 });
     }
 
     const msg = update?.message || update?.channel_post;
@@ -343,6 +471,70 @@ export default {
       reply = r.ok
         ? "🔄 Mengecek <code>idolfap.com</code> &amp; <code>idolfake.org</code>... Hasilnya (ada / tidak ada post baru) akan masuk ±30–60 detik."
         : `⚠️ Gagal memicu workflow (HTTP ${r.status || "?"}). Pastikan izin <code>GH_TOKEN</code> sudah mencakup <b>Actions: Read and write</b>.`;
+    } else if (cmd === "archive") {
+      const parts = arg.split(/\s+/).filter(Boolean);
+      const sub = (parts[0] || "status").toLowerCase();
+      if (sub === "status") {
+        const state = await loadNotifierState(env);
+        const arch = state?.archive && typeof state.archive === "object" ? state.archive : null;
+        if (!arch || Object.keys(arch).length === 0) {
+          reply = [
+            "📦 <b>Status Arsip Old Media</b>",
+            "<i>Belum ada ringkasan arsip tersimpan di state.</i>",
+            "",
+            "Mulai tarik arsip:",
+            "<code>/archive both 2 5</code>",
+            "<code>/archive idolfap 2 5 60</code>",
+          ].join("\n");
+        } else {
+          const lines = ["📦 <b>Status Arsip Old Media</b>"];
+          for (const [k, v] of Object.entries(arch)) {
+            if (v && typeof v === "object") {
+              const p = v.lastPage ?? v.page ?? "-";
+              const c = v.sentCount ?? v.totalSent ?? "-";
+              lines.push(`• <b>${escapeHtml(k)}</b>: hal terakhir <code>${escapeHtml(p)}</code> · terkirim <code>${escapeHtml(c)}</code>`);
+            } else {
+              lines.push(`• <b>${escapeHtml(k)}</b>: <code>${escapeHtml(String(v))}</code>`);
+            }
+          }
+          lines.push("", "<i>Contoh:</i> <code>/archive idolfake 6 10</code>");
+          reply = lines.join("\n");
+        }
+      } else {
+        const siteMap = {
+          both: "both",
+          all: "both",
+          if: "idolfap.com",
+          idolfap: "idolfap.com",
+          "idolfap.com": "idolfap.com",
+          fk: "idolfake.org",
+          idolfake: "idolfake.org",
+          "idolfake.org": "idolfake.org",
+        };
+        const site = siteMap[sub];
+        const pageFrom = parseInt(parts[1] || "", 10);
+        const pageTo = parseInt(parts[2] || String(pageFrom || ""), 10);
+        const maxPosts = parseInt(parts[3] || "60", 10);
+        if (!site || !Number.isFinite(pageFrom) || pageFrom < 1 || !Number.isFinite(pageTo) || pageTo < pageFrom) {
+          reply = "Format: <code>/archive &lt;both|idolfap|idolfake&gt; &lt;dari&gt; &lt;sampai&gt; [max]</code>\nContoh: <code>/archive both 2 5 60</code>";
+        } else {
+          const safeTo = Math.min(pageTo, pageFrom + 9);
+          const r = await dispatchWorkflow(
+            env,
+            {
+              site,
+              page_from: String(pageFrom),
+              page_to: String(safeTo),
+              max_posts: String(Math.max(1, Math.min(200, Number.isFinite(maxPosts) ? maxPosts : 60))),
+              reset_channel: "false",
+            },
+            "backfill-archive.yml",
+          );
+          reply = r.ok
+            ? `📦 Backfill arsip dipicu: <b>${escapeHtml(site)}</b> halaman <code>${pageFrom}–${safeTo}</code>.`
+            : `⚠️ Gagal memicu workflow arsip (HTTP ${r.status || "?"}).`;
+        }
+      }
     } else if (cmd === "status") {
       const [prefs, state] = await Promise.all([loadPrefs(env), loadNotifierState(env)]);
       reply = buildStatusText(prefs, state);

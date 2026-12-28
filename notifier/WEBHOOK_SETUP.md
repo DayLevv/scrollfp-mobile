@@ -21,6 +21,9 @@ Cukup **3 menit**, gratis 100%, tanpa kartu kredit, tanpa KV/database. **DM ke `
    - `GH_REPO` = `DayLevv/scrollfp-mobile`
    - `GH_TOKEN` = Fine-grained token dari Langkah 1 *(Secret)*
    - `WEBHOOK_SECRET` = teks acak bebas, misal `sf-radar-9823` *(Secret, opsional)*
+   - `TG_SAVE_CHAT_ID` *(opsional)* = Chat ID channel **Scroll Fap** untuk tombol inline `❤️ Simpan`
+   - `TG_SAVE_BOT_TOKEN` *(opsional)* = Token bot untuk menyimpan jika berbeda dari Radar bot (default pakai Radar bot)
+   - `SYNC_SECRET` *(opsional)* = Secret endpoint `GET /api/prefs?secret=...` untuk sinkronisasi watchlist ke Userscript/Extension (default pakai `WEBHOOK_SECRET`)
 
 Catat URL Worker kamu, contoh: `https://scrollfap-radar-webhook.<akun>.workers.dev`
 
@@ -32,7 +35,7 @@ Buka repo GitHub → **Settings → Secrets and variables → Actions → Variab
 ## 4. Aktifkan Webhook Telegram (Sekali Saja)
 Jalankan 1 baris ini di PowerShell (ganti token, URL Worker, dan secret):
 ```powershell
-Invoke-RestMethod -Uri "https://api.telegram.org/botTOKEN_RADAR_MU/setWebhook" -Method Post -ContentType "application/json" -Body '{"url":"https://URL_WORKER_MU","secret_token":"sf-radar-9823","allowed_updates":["message","channel_post"]}'
+Invoke-RestMethod -Uri "https://api.telegram.org/botTOKEN_RADAR_MU/setWebhook" -Method Post -ContentType "application/json" -Body '{"url":"https://URL_WORKER_MU","secret_token":"sf-radar-9823","allowed_updates":["message","channel_post","callback_query"]}'
 ```
 
 Selesai! Coba kirim `/help` atau `/status` di **DM `@ScrollFapRadarBot`** — balasan langsung masuk **< 1 detik**!
