@@ -1,37 +1,86 @@
-name: Deploy Cloudflare Worker (Scroll Fap Radar Webhook)
+name: Update Pipeline & Deploy Worker (Scroll Fap Update System)
 
 on:
   push:
     branches: [main]
-    paths:
-      - "notifier/radar-webhook-worker.js"
-      - "wrangler.toml"
-      - ".github/workflows/deploy-worker.yml"
   workflow_dispatch:
 
 jobs:
-  deploy:
+  update:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Checkout main
+      - name: Checkout main (with history for changed files)
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
           node-version: "22"
 
+      - name: Detect changed files
+        id: changes
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            CHANGED="manual workflow_dispatch"
+            WORKER_CHANGED="true"
+            NOTIFIER_CHANGED="true"
+            USERSCRIPT_CHANGED="false"
+          else
+            CHANGED=$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo "(commit pertama)")
+            WORKER_CHANGED=$(echo "$CHANGED" | grep -qE '^(notifier/radar-webhook-worker\.js|wrangler\.toml|\.github/workflows/deploy-worker\.yml)$' && echo "true" || echo "false")
+            NOTIFIER_CHANGED=$(echo "$CHANGED" | grep -qE '^notifier/(check-posts|backfill-archive|backfill-edit)\.mjs$' && echo "true" || echo "false")
+            USERSCRIPT_CHANGED=$(echo "$CHANGED" | grep -qE '^(extension/|scripts/build-userscript\.mjs)' && echo "true" || echo "false")
+          fi
+          {
+            echo "worker_changed=$WORKER_CHANGED"
+            echo "notifier_changed=$NOTIFIER_CHANGED"
+            echo "userscript_changed=$USERSCRIPT_CHANGED"
+            echo "files<<EOF"
+            echo "$CHANGED"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Bubble 1 — Sedang Dikerjakan
+        if: env.TG_RADAR_BOT_TOKEN != '' && env.TG_UPDATES_CHAT_ID != ''
+        env:
+          TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
+          TG_UPDATES_CHAT_ID: ${{ secrets.TG_UPDATES_CHAT_ID }}
+          COMMIT_MSG: ${{ github.event.head_commit.message || 'manual deploy' }}
+          SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          CHANGED_FILES: ${{ steps.changes.outputs.files }}
+          WORKER_CHANGED: ${{ steps.changes.outputs.worker_changed }}
+        run: |
+          SHORT_SHA="${SHA:0:7}"
+          COMMIT_URL="https://github.com/${REPO}/commit/${SHA}"
+          RUN_URL="https://github.com/${REPO}/actions/runs/${RUN_ID}"
+          FILES_FMT=$(echo "$CHANGED_FILES" | head -n 8 | sed 's/^/  • <code>/' | sed 's/$/<\/code>/')
+          DEPLOY_NOTE=""
+          if [ "$WORKER_CHANGED" = "true" ]; then
+            DEPLOY_NOTE=" + deploy Cloudflare Worker"
+          fi
+          BODY="Commit: <a href=\"${COMMIT_URL}\"><code>${SHORT_SHA}</code></a> — ${COMMIT_MSG}\nProses: syntax check + smoke test${DEPLOY_NOTE}\n\n<b>File berubah:</b>\n${FILES_FMT}\n\n<a href=\"${RUN_URL}\">Lihat GitHub Actions</a>"
+          node notifier/notify-update.mjs --stage doing --text "$BODY"
+
       - name: Syntax & Smoke Tests
+        id: tests
         run: |
           node --check notifier/check-posts.mjs
           node --check notifier/backfill-archive.mjs
           node --check notifier/backfill-edit.mjs
           node --check notifier/radar-webhook-worker.js
-          node notifier/test-smoke.mjs
+          node --check notifier/notify-update.mjs
+          TEST_OUT=$(node notifier/test-smoke.mjs)
+          echo "$TEST_OUT"
+          echo "summary=$TEST_OUT" >> "$GITHUB_OUTPUT"
 
       - name: Deploy Worker to Cloudflare
-        if: env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
+        id: deploy
+        if: steps.changes.outputs.worker_changed == 'true' && env.CLOUDFLARE_API_TOKEN != '' && env.CLOUDFLARE_ACCOUNT_ID != ''
         uses: cloudflare/wrangler-action@v3
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -41,7 +90,7 @@ jobs:
           accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: "3"
 
-      - name: Notify SF Update Sistem
+      - name: Bubble 2 — Update Selesai
         if: always() && env.TG_RADAR_BOT_TOKEN != '' && env.TG_UPDATES_CHAT_ID != ''
         env:
           TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
@@ -49,10 +98,49 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           COMMIT_MSG: ${{ github.event.head_commit.message || 'manual deploy' }}
           SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          TEST_SUMMARY: ${{ steps.tests.outputs.summary || 'gagal' }}
+          DEPLOY_OUTCOME: ${{ steps.deploy.outcome }}
         run: |
           SHORT_SHA="${SHA:0:7}"
-          if [ "$JOB_STATUS" = "success" ]; then
-            node notifier/notify-update.mjs --stage done --text "Cloudflare Worker auto-deploy selesai (<code>${SHORT_SHA}</code>)\n${COMMIT_MSG}"
+          COMMIT_URL="https://github.com/${REPO}/commit/${SHA}"
+          RUN_URL="https://github.com/${REPO}/actions/runs/${RUN_ID}"
+          if [ "$DEPLOY_OUTCOME" = "success" ]; then
+            DEPLOY_LINE="☁️ Cloudflare Worker: <b>ter-deploy ✅</b>"
+          elif [ "$DEPLOY_OUTCOME" = "failure" ]; then
+            DEPLOY_LINE="☁️ Cloudflare Worker: <b>gagal ❌</b>"
           else
-            node notifier/notify-update.mjs --stage done --text "⚠️ Auto-deploy Cloudflare Worker gagal (<code>${SHORT_SHA}</code>) — cek tab Actions."
+            DEPLOY_LINE="☁️ Cloudflare Worker: <i>tidak ada perubahan (dilewati)</i>"
           fi
+          if [ "$JOB_STATUS" = "success" ]; then
+            BODY="Commit: <a href=\"${COMMIT_URL}\"><code>${SHORT_SHA}</code></a> — ${COMMIT_MSG}\n🧪 Test: <code>${TEST_SUMMARY}</code>\n${DEPLOY_LINE}\n\n<a href=\"${RUN_URL}\">Detail Log Actions</a>"
+          else
+            BODY="⚠️ Pipeline gagal pada <a href=\"${COMMIT_URL}\"><code>${SHORT_SHA}</code></a>\n🧪 Test: <code>${TEST_SUMMARY}</code>\n${DEPLOY_LINE}\n\n<a href=\"${RUN_URL}\">Cek Error di Actions</a>"
+          fi
+          node notifier/notify-update.mjs --stage done --text "$BODY"
+
+      - name: Bubble 3 — Langkah Selanjutnya
+        if: success() && env.TG_RADAR_BOT_TOKEN != '' && env.TG_UPDATES_CHAT_ID != ''
+        env:
+          TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
+          TG_UPDATES_CHAT_ID: ${{ secrets.TG_UPDATES_CHAT_ID }}
+          WORKER_CHANGED: ${{ steps.changes.outputs.worker_changed }}
+          NOTIFIER_CHANGED: ${{ steps.changes.outputs.notifier_changed }}
+          USERSCRIPT_CHANGED: ${{ steps.changes.outputs.userscript_changed }}
+        run: |
+          STEPS=""
+          if [ "$WORKER_CHANGED" = "true" ]; then
+            STEPS="${STEPS}\n• Tes klik tombol <b>⭐ Watch</b> / kirim <code>/tags</code> di DM <b>@ScrollFapRadarBot</b>."
+          fi
+          if [ "$NOTIFIER_CHANGED" = "true" ]; then
+            STEPS="${STEPS}\n• Tunggu run berikutnya atau kirim <code>/check</code> untuk memverifikasi post baru."
+          fi
+          if [ "$USERSCRIPT_CHANGED" = "true" ]; then
+            STEPS="${STEPS}\n• Update Userscript di Tampermonkey HP bila ada perubahan <code>extension/scrollfp-mobile.user.js</code>."
+          fi
+          if [ -z "$STEPS" ]; then
+            STEPS="\n• Tidak ada tindakan manual — semua otomatis sinkron."
+          fi
+          BODY="Checklist verifikasi:${STEPS}"
+          node notifier/notify-update.mjs --stage next --text "$BODY"
