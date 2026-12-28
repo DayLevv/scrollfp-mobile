@@ -843,6 +843,13 @@ function parseRelativeTimestamp(raw, nowMs = Date.now()) {
 export function extractPublishedAtFromHtml(html) {
   const src = String(html || "");
   if (!src) return "";
+  // Site-specific exact timestamp (e.g. idolfap/idolfake: <div class="post-date-inside" data-date-short="2026-12-28 18:28:37">December 29</div>)
+  const exactDataDateRe = /\bdata-(?:date-short|date-full|date-long|date-iso|published|created|upload(?:ed)?|date)(?:-[a-z]+)?\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  let edm;
+  while ((edm = exactDataDateRe.exec(src)) !== null) {
+    const iso = parseIsoTimestamp(edm[1] || edm[2]);
+    if (iso) return iso;
+  }
   const metaKeys = [
     "article:published_time",
     "og:article:published_time",
@@ -869,12 +876,6 @@ export function extractPublishedAtFromHtml(html) {
   const tm = src.match(timeRe);
   if (tm) {
     const iso = parseIsoTimestamp(tm[1] || tm[2]);
-    if (iso) return iso;
-  }
-  const dataDateRe = /\bdata-(?:published|created|upload(?:ed)?|date)(?:-at)?\s*=\s*(?:"([^"]+)"|'([^']+)')/i;
-  const dm = src.match(dataDateRe);
-  if (dm) {
-    const iso = parseIsoTimestamp(dm[1] || dm[2]);
     if (iso) return iso;
   }
   // Fallback: inner text of <time>...</time> or elements with date/upload/time class
