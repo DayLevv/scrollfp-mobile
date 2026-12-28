@@ -21,6 +21,7 @@ import {
   enrichPostFromDetail,
   extractStatsFromHtml,
   extractVideoUrlFromHtml,
+  matchWatchlist,
   parseListingHtml,
 } from "./check-posts.mjs";
 
@@ -175,14 +176,20 @@ export function parseExportedMessage(msg) {
   const id = idMatch[1];
 
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  let title = (lines[0] || id)
-    .replace(/^(?:🎬|🖼|🎥|📷)\s*/u, "")
-    .replace(/^\[(?:VIDEO|FOTO)(?:\s*\(\d+\))?\]\s*/i, "")
+  const favLine = lines.find((l) => /^💖\s*━+\s*FAVORIT\s*·/i.test(l));
+  const titleLine = lines.find((l) => !/^💖\s*━+\s*FAVORIT\s*·/i.test(l)) || "";
+  let title = titleLine
+    .replace(/^(?:🎬|🖼|🎥|📷|📦)\s*/u, "")
+    .replace(/^\[(?:VIDEO|FOTO|MEDIA)(?:\s*\([^)]+\))?\]\s*/i, "")
     .trim();
 
   let mediaKind = "video";
   let mediaCount = 1;
-  if (/\[FOTO(?:\s*\((\d+)\))?\]|GALERI/i.test(text) || /^🖼/u.test(lines[0] || "")) {
+  if (/\[MEDIA(?:\s*\((\d+)V\+(\d+)F\))?\]/i.test(text) || /^📦/u.test(titleLine)) {
+    mediaKind = "mixed";
+    const mm = text.match(/\[MEDIA\s*\((\d+)V\+(\d+)F\)\]/i);
+    if (mm) mediaCount = (Number(mm[1]) || 0) + (Number(mm[2]) || 0) || 1;
+  } else if (/\[FOTO(?:\s*\((\d+)\))?\]|GALERI/i.test(text) || /^🖼/u.test(titleLine)) {
     mediaKind = "gallery";
     const cm = text.match(/\[FOTO\s*\((\d+)\)\]|(\d+)\s*foto/i);
     if (cm) mediaCount = Number(cm[1] || cm[2]) || 1;
@@ -214,11 +221,21 @@ export function parseExportedMessage(msg) {
     }
   }
   const matchedTags = [];
+  if (favLine) {
+    const favBody = favLine
+      .replace(/^💖\s*━+\s*FAVORIT\s*·\s*/i, "")
+      .replace(/\s*━+\s*$/, "")
+      .trim();
+    for (const mt of favBody.split(",")) {
+      const v = mt.trim().toLowerCase();
+      if (v && !matchedTags.includes(v)) matchedTags.push(v);
+    }
+  }
   const matchLine = lines.find((l) => /^⭐\s*Match:/i.test(l));
   if (matchLine) {
     for (const mt of matchLine.replace(/^⭐\s*Match:\s*/i, "").split(",")) {
-      const v = mt.trim();
-      if (v) matchedTags.push(v);
+      const v = mt.trim().toLowerCase();
+      if (v && !matchedTags.includes(v)) matchedTags.push(v);
     }
   }
   const updatedNoteMatch = text.match(/\(🔄\s*(diperbarui\s+[\d:]+\s*WIB)\)/i);
@@ -238,9 +255,10 @@ export function parseExportedMessage(msg) {
   const rMatch = text.match(/Rating:\s*(-?\d+(?:\.\d{1,2})?)/i);
   const lMatch = text.match(/♥\s*(\d{1,7})/);
   const isOldFormat =
-    !/^\[(?:VIDEO|FOTO)/i.test((lines[0] || "").replace(/^(?:🎬|🖼)\s*/u, "")) ||
+    !/^\[(?:VIDEO|FOTO|MEDIA)/i.test(titleLine.replace(/^(?:🎬|🖼|📦)\s*/u, "")) ||
     !/:\d{2}:\d{2}\s*WIB/.test(text) ||
-    /creator(?:'s)? profile/i.test(text);
+    /creator(?:'s)? profile/i.test(text) ||
+    /^⭐\s*Match:/im.test(text);
   const hasMedia = Boolean(msg.media_type || msg.photo || msg.file);
   const isAnimation = msg.media_type === "animation";
   const sentDate = msg.date ? new Date(msg.date) : new Date();
@@ -367,6 +385,22 @@ async function run() {
   }
   const baseApi = token ? `https://api.telegram.org/bot${token}` : "";
 
+  // Resolve active watchlist from RADAR_PREFS env (if set) so pre-/watch posts also get FAVORIT banner
+  let envWatchlist = [];
+  if (process.env.RADAR_PREFS) {
+    try {
+      const parsed = JSON.parse(process.env.RADAR_PREFS);
+      if (Array.isArray(parsed?.watchlist)) {
+        envWatchlist = parsed.watchlist.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean);
+      }
+    } catch {
+      // ignore invalid RADAR_PREFS
+    }
+  }
+  if (envWatchlist.length > 0) {
+    console.log(`[watchlist] active (${envWatchlist.length}): ${envWatchlist.join(", ")}`);
+  }
+
   // Normalize into list of channels
   let channels = [];
   if (Array.isArray(raw.channels)) {
@@ -453,17 +487,22 @@ async function run() {
         }
       }
 
+      const mergedMatched = [...new Set([
+        ...(Array.isArray(item.matchedTags) ? item.matchedTags.map((t) => String(t || "").trim().toLowerCase()).filter(Boolean) : []),
+        ...matchWatchlist(post, envWatchlist),
+      ])];
+
       const hasButton = /^https?:\/\//i.test(post.detail_url || "");
       const replyMarkup = hasButton
         ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
         : undefined;
       const opts = { includeLink: !hasButton, now: item.sentDate, extraNote: item.extraNote || "" };
       const newText = item.hasMedia
-        ? buildCaptionSafe(post, item.matchedTags || [], opts)
-        : buildPostMessage(post, item.matchedTags || [], opts);
+        ? buildCaptionSafe(post, mergedMatched, opts)
+        : buildPostMessage(post, mergedMatched, opts);
 
       if (args.dryRun) {
-        console.log(`[dry-run] ${ch.name} #${item.messageId} ${item.isAnimation && args.replaceGifs ? "[GIF->VIDEO]" : "[CAPTION]"} ${post.host}#${post.id}`);
+        console.log(`[dry-run] ${ch.name} #${item.messageId} ${item.isAnimation && args.replaceGifs ? "[GIF->VIDEO]" : "[CAPTION]"} ${post.host}#${post.id}${mergedMatched.length ? ` [FAV:${mergedMatched.join(",")}]` : ""}`);
         if (item.isAnimation && args.replaceGifs) totalReplaced++;
         else totalEdited++;
         continue;

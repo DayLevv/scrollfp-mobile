@@ -9,10 +9,10 @@ on:
         type: boolean
         default: true
       replace_gifs:
-        description: "Ubah 16 pesan GIF lama menjadi VIDEO asli di tempat (ffmpeg)"
+        description: "Ubah pesan GIF lama menjadi VIDEO asli di tempat (ffmpeg)"
         required: false
         type: boolean
-        default: true
+        default: false
 
 permissions:
   contents: read
@@ -41,8 +41,9 @@ jobs:
           TG_RADAR_BOT_TOKEN: ${{ secrets.TG_RADAR_BOT_TOKEN }}
           IDOLFAP_COOKIE: ${{ secrets.IDOLFAP_COOKIE }}
           IDOLFAKE_COOKIE: ${{ secrets.IDOLFAKE_COOKIE }}
+          RADAR_PREFS: ${{ vars.RADAR_PREFS }}
           FETCH_STATS: ${{ github.event.inputs.fetch_stats || 'true' }}
-          REPLACE_GIFS: ${{ github.event.inputs.replace_gifs || 'true' }}
+          REPLACE_GIFS: ${{ github.event.inputs.replace_gifs || 'false' }}
         run: |
           ARGS="--export notifier/backfill-all.json"
           if [ "$FETCH_STATS" = "true" ]; then
