@@ -1411,7 +1411,7 @@ function packWatchPickerCallback(terms) {
   return packed;
 }
 
-export function buildPostReplyMarkup(post, { noButton = false, includeActions = true } = {}) {
+export function buildPostReplyMarkup(post, { noButton = false, includeActions = true, albumRange = null } = {}) {
   const hasUrl = /^https?:\/\//i.test(post?.detail_url || "");
   if (noButton) return undefined;
   const rows = [];
@@ -1419,7 +1419,11 @@ export function buildPostReplyMarkup(post, { noButton = false, includeActions = 
     rows.push([{ text: "↗️ Buka Postingan", url: post.detail_url }]);
   }
   if (includeActions) {
-    const actionRow = [{ text: "❤️ Simpan", callback_data: "sv" }];
+    const saveCb =
+      albumRange && albumRange.firstMsgId && albumRange.count > 0
+        ? `sva:${albumRange.firstMsgId}:${Math.min(100, albumRange.count)}`
+        : "sv";
+    const actionRow = [{ text: albumRange ? "❤️ Simpan Album" : "❤️ Simpan", callback_data: saveCb }];
     const actorTerms = pickActorTermsForWatch(post);
     if (actorTerms.length === 1) {
       const term = actorTerms[0];
@@ -1447,6 +1451,27 @@ export function buildPostReplyMarkup(post, { noButton = false, includeActions = 
     rows.push(actionRow);
   }
   return rows.length > 0 ? { inline_keyboard: rows } : undefined;
+}
+
+async function sendAlbumActionBar(baseApi, chatId, post, firstMsgId, count, label = "Album") {
+  if (!firstMsgId || count < 1) return;
+  const barMarkup = buildPostReplyMarkup(post, {
+    noButton: false,
+    includeActions: true,
+    albumRange: { firstMsgId, count },
+  });
+  if (!barMarkup) return;
+  await tgCall(baseApi, "sendMessage", {
+    chat_id: chatId,
+    text: `⚡ <b>${escapeHtml(label)} (${count})</b> · ID <code>${escapeHtml(post.id)}</code>`,
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+    reply_parameters: {
+      message_id: firstMsgId,
+      allow_sending_without_reply: true,
+    },
+    reply_markup: barMarkup,
+  }).catch(() => {});
 }
 
 async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie = "", cache = null) {
@@ -1539,6 +1564,7 @@ async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie =
       }
     }
     if (sentTotal > 0) {
+      await sendAlbumActionBar(baseApi, chatId, post, firstMsgId, sentTotal, "Album Media");
       return { ok: true, mode: `mixed_album:${sentTotal}`, messageId: firstMsgId, isCaption: true, includeLink: true, noButton: true };
     }
   }
@@ -1677,7 +1703,10 @@ async function sendPostNotification(baseApi, chatId, post, matchedTags, cookie =
         }
       }
     }
-    if (sentTotal > 0) return { ok: true, mode: `album:${sentTotal}`, messageId: firstMsgId, isCaption: true, includeLink: true, noButton: true };
+    if (sentTotal > 0) {
+      await sendAlbumActionBar(baseApi, chatId, post, firstMsgId, sentTotal, "Galeri Foto");
+      return { ok: true, mode: `album:${sentTotal}`, messageId: firstMsgId, isCaption: true, includeLink: true, noButton: true };
+    }
   }
 
   // 3. SINGLE FULL-RES PHOTO (or thumbnail fallback for HLS / >50MB / locked)

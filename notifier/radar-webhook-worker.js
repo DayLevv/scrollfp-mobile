@@ -379,6 +379,29 @@ export default {
             await answer(`Gagal simpan: ${cp?.description || "cek akses admin bot"}`, true);
           }
         }
+      } else if (data.startsWith("sva:")) {
+        const [, startStr, countStr] = data.split(":");
+        const firstId = parseInt(startStr || "", 10);
+        const count = Math.max(1, Math.min(100, parseInt(countStr || "1", 10) || 1));
+        const saveChatId = String(env.TG_SAVE_CHAT_ID || env.TG_CHAT_ID || "").trim();
+        const saveToken = cleanToken(env.TG_SAVE_BOT_TOKEN) || token;
+        if (!saveChatId) {
+          await answer("Set TG_SAVE_CHAT_ID di Worker Cloudflare dulu.", true);
+        } else if (!cqChat?.id || !Number.isFinite(firstId) || firstId <= 0) {
+          await answer("Album sumber tidak ditemukan.", true);
+        } else {
+          const ids = Array.from({ length: count }, (_, i) => firstId + i);
+          const cp = await tgCall(saveToken, "copyMessages", {
+            chat_id: saveChatId,
+            from_chat_id: cqChat.id,
+            message_ids: ids,
+          });
+          if (cp?.ok) {
+            await answer(`❤️ Seluruh album (${ids.length} media) disimpan ke Scroll Fap Save!`);
+          } else {
+            await answer(`Gagal simpan album: ${cp?.description || "cek akses admin bot"}`, true);
+          }
+        }
       } else if (data.startsWith("wp:")) {
         const names = data
           .slice(3)
