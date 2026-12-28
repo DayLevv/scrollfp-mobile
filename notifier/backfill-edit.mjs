@@ -18,6 +18,7 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   buildPostMessage,
+  buildPostReplyMarkup,
   enrichPostFromDetail,
   extractStatsFromHtml,
   extractVideoUrlFromHtml,
@@ -493,9 +494,7 @@ async function run() {
       ])];
 
       const hasButton = /^https?:\/\//i.test(post.detail_url || "");
-      const replyMarkup = hasButton
-        ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
-        : undefined;
+      const replyMarkup = buildPostReplyMarkup(post, { noButton: false, includeActions: true });
       const opts = { includeLink: !hasButton, now: item.sentDate, extraNote: item.extraNote || "" };
       const newText = item.hasMedia
         ? buildCaptionSafe(post, mergedMatched, opts)

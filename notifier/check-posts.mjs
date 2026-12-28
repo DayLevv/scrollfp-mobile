@@ -1410,7 +1410,7 @@ function packWatchPickerCallback(terms) {
   return packed;
 }
 
-function buildPostReplyMarkup(post, { noButton = false, includeActions = true } = {}) {
+export function buildPostReplyMarkup(post, { noButton = false, includeActions = true } = {}) {
   const hasUrl = /^https?:\/\//i.test(post?.detail_url || "");
   if (noButton) return undefined;
   const rows = [];
