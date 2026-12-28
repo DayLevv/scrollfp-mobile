@@ -1453,7 +1453,7 @@ export function buildPostReplyMarkup(post, { noButton = false, includeActions = 
   return rows.length > 0 ? { inline_keyboard: rows } : undefined;
 }
 
-async function sendAlbumActionBar(baseApi, chatId, post, firstMsgId, count, label = "Album") {
+export async function sendAlbumActionBar(baseApi, chatId, post, firstMsgId, count, label = "Album") {
   if (!firstMsgId || count < 1) return;
   const barMarkup = buildPostReplyMarkup(post, {
     noButton: false,

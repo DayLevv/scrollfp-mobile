@@ -24,6 +24,7 @@ import {
   extractVideoUrlFromHtml,
   matchWatchlist,
   parseListingHtml,
+  sendAlbumActionBar,
 } from "./check-posts.mjs";
 
 dns.setDefaultResultOrder("ipv4first");
@@ -38,6 +39,7 @@ function parseArgs(argv) {
     dryRun: false,
     fetchStats: false,
     replaceGifs: false,
+    sendAlbumBars: false,
     limit: 0,
     delayMs: 1100,
     onlyOld: false,
@@ -49,6 +51,7 @@ function parseArgs(argv) {
     else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--fetch-stats") args.fetchStats = true;
     else if (a === "--replace-gifs") args.replaceGifs = true;
+    else if (a === "--send-album-bars") args.sendAlbumBars = true;
     else if (a === "--only-old") args.onlyOld = true;
     else if (a === "--limit" && argv[i + 1]) args.limit = Number(argv[++i]) || 0;
     else if (a === "--delay-ms" && argv[i + 1]) args.delayMs = Math.max(300, Number(argv[++i]) || 1100);
@@ -577,6 +580,12 @@ async function run() {
       } else {
         totalFailed++;
         console.error(`[fail] ${ch.name} #${item.messageId}: ${res.data?.description || res.status}`);
+      }
+
+      if (args.sendAlbumBars && item.hasMedia && Number(post.media_count || 1) >= 2 && !item.isAnimation) {
+        const label = post.media_kind === "gallery" ? "Galeri Foto" : "Album Media";
+        await sendAlbumActionBar(baseApi, ch.chatId, post, item.messageId, Number(post.media_count || 2), label);
+        console.log(`[album-bar] ${ch.name} reply->#${item.messageId} (${post.media_count})`);
       }
       await sleep(args.delayMs);
     }
