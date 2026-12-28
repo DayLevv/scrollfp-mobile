@@ -32,6 +32,16 @@ on:
         required: false
         type: boolean
         default: false
+      report_chat_id:
+        description: "Chat ID DM untuk update progress bar live"
+        required: false
+        type: string
+        default: ""
+      progress_msg_id:
+        description: "Message ID pesan progress live di DM bot"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -81,6 +91,8 @@ jobs:
           PAGE_TO: ${{ github.event.inputs.page_to || '5' }}
           MAX_POSTS: ${{ github.event.inputs.max_posts || '60' }}
           RESET_CHANNEL: ${{ github.event.inputs.reset_channel || 'false' }}
+          REPORT_CHAT_ID: ${{ github.event.inputs.report_chat_id || '' }}
+          PROGRESS_MSG_ID: ${{ github.event.inputs.progress_msg_id || '' }}
         run: node repo/notifier/backfill-archive.mjs --config repo/notifier/config.json --state state/state.json
 
       - name: Save state to notifier-state branch

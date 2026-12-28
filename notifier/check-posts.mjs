@@ -41,6 +41,7 @@ function parseArgs(argv) {
     sendDigest: process.env.SEND_DIGEST === "true",
     digestHours: Math.max(1, Math.min(336, parseInt(process.env.DIGEST_HOURS || "24", 10) || 24)),
     reportChatId: String(process.env.REPORT_CHAT_ID || "").trim().replace(/\s+/g, ""),
+    progressMsgId: Number(process.env.PROGRESS_MSG_ID || 0) || 0,
     refreshPost: String(process.env.REFRESH_POST || "").trim(),
     fixtures: {},
   };
@@ -56,6 +57,7 @@ function parseArgs(argv) {
     else if (a === "--digest") args.sendDigest = true;
     else if (a === "--digest-hours" && argv[i + 1]) args.digestHours = Math.max(1, Math.min(336, parseInt(argv[++i], 10) || 24));
     else if (a === "--report-chat-id" && argv[i + 1]) args.reportChatId = argv[++i];
+    else if (a === "--progress-msg-id" && argv[i + 1]) args.progressMsgId = Number(argv[++i]) || 0;
     else if (a === "--refresh-post" && argv[i + 1]) args.refreshPost = argv[++i];
     else if (a === "--fixture" && argv[i + 1]) {
       const pair = argv[++i];
@@ -803,6 +805,84 @@ export function extractGalleryUrlsFromHtml(html, detailUrl, expectedCount = 0) {
   return urls;
 }
 
+function parseIsoTimestamp(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return "";
+  // Normalize "YYYY-MM-DD HH:MM:SS" to UTC ISO if no timezone offset is present.
+  if (/^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?$/.test(s)) {
+    s = s.replace(" ", "T");
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(s)) s += ":00";
+    s += "Z";
+  }
+  const ms = Date.parse(s);
+  if (!Number.isFinite(ms)) return "";
+  const year = new Date(ms).getUTCFullYear();
+  if (year < 2010 || year > 2100) return "";
+  return new Date(ms).toISOString();
+}
+
+export function extractPublishedAtFromHtml(html) {
+  const src = String(html || "");
+  if (!src) return "";
+  const metaKeys = [
+    "article:published_time",
+    "og:article:published_time",
+    "video:release_date",
+    "datePublished",
+    "uploadDate",
+    "pubdate",
+    "publishdate",
+    "published_time",
+    "date",
+  ];
+  for (const key of metaKeys) {
+    const val = extractMetaContent(src, key);
+    const iso = parseIsoTimestamp(val);
+    if (iso) return iso;
+  }
+  const jsonLdRe = /"(?:datePublished|uploadDate|dateCreated)"\s*:\s*"([^"]+)"/i;
+  const jm = src.match(jsonLdRe);
+  if (jm) {
+    const iso = parseIsoTimestamp(jm[1]);
+    if (iso) return iso;
+  }
+  const timeRe = /<time\b[^>]*\bdatetime\s*=\s*(?:"([^"]+)"|'([^']+)')/i;
+  const tm = src.match(timeRe);
+  if (tm) {
+    const iso = parseIsoTimestamp(tm[1] || tm[2]);
+    if (iso) return iso;
+  }
+  const dataDateRe = /\bdata-(?:published|created|upload(?:ed)?|date)(?:-at)?\s*=\s*(?:"([^"]+)"|'([^']+)')/i;
+  const dm = src.match(dataDateRe);
+  if (dm) {
+    const iso = parseIsoTimestamp(dm[1] || dm[2]);
+    if (iso) return iso;
+  }
+  return "";
+}
+
+function renderProgressBar(pct) {
+  const clamped = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  const filled = Math.round(clamped / 10);
+  return `${"▰".repeat(filled)}${"▱".repeat(10 - filled)}`;
+}
+
+async function editProgressMessage(radarBot, reportChatId, progressMsgId, text) {
+  if (!radarBot || !reportChatId || !progressMsgId) return false;
+  try {
+    const r = await tgCall(radarBot.baseApi, "editMessageText", {
+      chat_id: reportChatId,
+      message_id: progressMsgId,
+      text,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+    return Boolean(r?.ok);
+  } catch {
+    return false;
+  }
+}
+
 export function enrichPostFromDetail(post, detailHtml, detailUrl, httpStatus = 200) {
   const updated = { ...post };
   const detailTags = extractTagsFromHtml(detailHtml, detailUrl, true);
@@ -812,6 +892,8 @@ export function enrichPostFromDetail(post, detailHtml, detailUrl, httpStatus = 2
   const detailStats = extractStatsFromHtml(detailHtml);
   if (detailStats.rating) updated.rating = pickBetterRating(updated.rating, detailStats.rating);
   if (detailStats.likes) updated.likes = detailStats.likes;
+  const publishedAt = extractPublishedAtFromHtml(detailHtml);
+  if (publishedAt) updated.published_at = publishedAt;
   const ogTitle = extractMetaContent(detailHtml, "og:title");
   if (ogTitle && (updated.title === updated.id || updated.title.length < 4)) {
     updated.title = ogTitle.replace(/\s*[-|•]\s*(?:idolfap|idolfake).*$/i, "").trim() || updated.title;
@@ -990,7 +1072,11 @@ export function buildPostMessage(
     lines.push(`<i>⚠️ ${escapeHtml(extraNote)}</i>`);
   }
 
-  lines.push(`🕒 <code>${escapeHtml(formatWibTime(now))}</code>${extraNote && extraNote.startsWith("STATS_UPDATED:") ? `  <i>(🔄 ${escapeHtml(extraNote.slice(14))})</i>` : ""}`);
+  const pubMs = post.published_at ? Date.parse(post.published_at) : NaN;
+  if (Number.isFinite(pubMs)) {
+    lines.push(`📅 Upload: <code>${escapeHtml(formatWibTime(new Date(pubMs)))}</code>`);
+  }
+  lines.push(`🕒 Kirim: <code>${escapeHtml(formatWibTime(now))}</code>${extraNote && extraNote.startsWith("STATS_UPDATED:") ? `  <i>(🔄 ${escapeHtml(extraNote.slice(14))})</i>` : ""}`);
 
   if (includeLink && post.detail_url) {
     lines.push("", `↗️ <a href="${escapeHtml(post.detail_url)}">Buka Postingan</a>`);
@@ -1778,12 +1864,18 @@ async function run() {
     const digestText = buildDigestMessage(args.digestHours);
     if (canSendTg && radarBot) {
       const targetChat = args.reportChatId || radarBot.chatId;
-      await tgCall(radarBot.baseApi, "sendMessage", {
-        chat_id: targetChat,
-        text: digestText,
-        parse_mode: "HTML",
-        disable_web_page_preview: true,
-      });
+      const edited =
+        args.reportChatId && args.progressMsgId
+          ? await editProgressMessage(radarBot, args.reportChatId, args.progressMsgId, digestText)
+          : false;
+      if (!edited) {
+        await tgCall(radarBot.baseApi, "sendMessage", {
+          chat_id: targetChat,
+          text: digestText,
+          parse_mode: "HTML",
+          disable_web_page_preview: true,
+        });
+      }
       console.log(`[digest] terkirim (${args.digestHours}h) ke ${targetChat}`);
     } else {
       console.log(`[dry-run digest]\n${digestText}`);
@@ -1958,7 +2050,21 @@ async function run() {
     await processTelegramCommands(radarBot, alertBot, config, state, cooldownMs, cooldownHours, { alertDedicated });
   }
 
-  for (const site of config.sites) {
+  if (canSendTg && radarBot && args.reportChatId && args.progressMsgId) {
+    await editProgressMessage(
+      radarBot,
+      args.reportChatId,
+      args.progressMsgId,
+      [
+        "<b>🔍 Mengecek Postingan Baru</b>",
+        `<code>${renderProgressBar(30)}</code> <b>30%</b>`,
+        "<i>Mengambil halaman terbaru idolfap.com &amp; idolfake.org...</i>",
+      ].join("\n"),
+    );
+  }
+
+  for (let siteIdx = 0; siteIdx < config.sites.length; siteIdx++) {
+    const site = config.sites[siteIdx];
     const host = site.host.toLowerCase();
     const siteSlug = host.split(".")[0].replace(/[^a-z0-9]/gi, "").toUpperCase();
     const siteChatId = String(process.env[`TG_${siteSlug}_CHAT_ID`] || "").trim().replace(/\s+/g, "");
@@ -2176,6 +2282,7 @@ async function run() {
                 status: post.status,
                 status_reason: post.status_reason,
                 detail_url: post.detail_url,
+                published_at: post.published_at || "",
                 rating: post.rating || "",
                 likes: post.likes || "",
               },
@@ -2402,17 +2509,23 @@ async function run() {
       totalSent > 0
         ? `✅ <b>Cek selesai — ${totalSent} postingan baru dikirim!</b>`
         : `✅ <b>Cek selesai — tidak ada postingan terbaru.</b>`,
+      `<code>${renderProgressBar(100)}</code> <b>100%</b>`,
       "",
       ...siteLines,
       "",
       `<i>🕒 ${escapeHtml(formatWibTime(new Date()))}</i>`,
     ].join("\n");
-    await tgCall(radarBot.baseApi, "sendMessage", {
-      chat_id: args.reportChatId,
-      text: reportText,
-      parse_mode: "HTML",
-      disable_web_page_preview: true,
-    });
+    const edited = args.progressMsgId
+      ? await editProgressMessage(radarBot, args.reportChatId, args.progressMsgId, reportText)
+      : false;
+    if (!edited) {
+      await tgCall(radarBot.baseApi, "sendMessage", {
+        chat_id: args.reportChatId,
+        text: reportText,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
+    }
   }
 
   if (canSendTg && radarBot && baselineInitHosts.length > 0) {

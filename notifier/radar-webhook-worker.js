@@ -171,6 +171,56 @@ async function dispatchWorkflow(env, inputs = {}, wfOverride = "") {
   }
 }
 
+function renderProgressBar(pct) {
+  const c = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+  const f = Math.round(c / 10);
+  return `${"▰".repeat(f)}${"▱".repeat(10 - f)}`;
+}
+
+async function dispatchWithProgress(env, token, replyChatId, title, inputs = {}, wfOverride = "") {
+  const initMsg = await tgCall(token, "sendMessage", {
+    chat_id: replyChatId,
+    text: [
+      title,
+      `<code>${renderProgressBar(10)}</code> <b>10%</b>`,
+      "<i>Mengantre / menyiapkan runner GitHub Actions...</i>",
+    ].join("\n"),
+    parse_mode: "HTML",
+    disable_web_page_preview: true,
+  });
+  const msgId = initMsg?.result?.message_id;
+  const fullInputs = {
+    ...inputs,
+    report_chat_id: String(replyChatId),
+    ...(msgId ? { progress_msg_id: String(msgId) } : {}),
+  };
+  const r = await dispatchWorkflow(env, fullInputs, wfOverride);
+  if (!r.ok && msgId) {
+    await tgCall(token, "editMessageText", {
+      chat_id: replyChatId,
+      message_id: msgId,
+      text: `${title}\n❌ Gagal memicu workflow (HTTP ${r.status || "?"}).`,
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    });
+  }
+  return r;
+}
+
+async function loadRecentRuns(env) {
+  if (!env.GH_TOKEN || !env.GH_REPO) return [];
+  try {
+    const res = await fetch(`${GH_API_BASE}/repos/${env.GH_REPO}/actions/runs?per_page=5`, {
+      headers: ghHeaders(env),
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data.workflow_runs) ? data.workflow_runs : [];
+  } catch {
+    return [];
+  }
+}
+
 function buildHelpText() {
   return [
     "<b>📡 Perintah Scroll Fap Radar</b>",
@@ -180,10 +230,11 @@ function buildHelpText() {
     "<code>/mode all</code> — semua postingan",
     "<code>/mode filter</code> — hanya tag/idol",
     "<code>/unpublic on|off</code> — tampil/sembunyikan unpublik",
-    "<code>/check</code> — paksa cek website sekarang",
-    "<code>/digest [24|168]</code> — kirim rekap top post",
+    "<code>/check</code> — paksa cek website (live bar)",
+    "<code>/digest [24|168]</code> — kirim rekap top post (live bar)",
     "<code>/archive status</code> — cek progres arsip Old Media",
-    "<code>/archive both 2 5</code> — tarik arsip halaman 2–5",
+    "<code>/archive both 2 5</code> — tarik arsip (live bar)",
+    "<code>/jobs</code> — lihat antrean GitHub Actions",
     "<code>/status</code> — cek status site",
     "",
     "<i>⚡ Mode instan aktif (webhook).</i>",
@@ -468,21 +519,39 @@ export default {
         reply = "Gunakan: <code>/unpublic off</code> (sembunyikan) atau <code>/unpublic on</code> (tampilkan)";
       }
     } else if (cmd === "check" || cmd === "sync") {
-      const r = await dispatchWorkflow(env, { report_chat_id: String(replyChatId) });
-      reply = r.ok
-        ? "🔄 Mengecek <code>idolfap.com</code> &amp; <code>idolfake.org</code>... Hasilnya (ada / tidak ada post baru) akan masuk ±30–60 detik."
-        : `⚠️ Gagal memicu workflow (HTTP ${r.status || "?"}). Pastikan izin <code>GH_TOKEN</code> sudah mencakup <b>Actions: Read and write</b>.`;
+      await dispatchWithProgress(env, token, replyChatId, "<b>🔍 Mengecek Postingan Baru</b>");
+      reply = "";
     } else if (cmd === "digest") {
       const rawHours = parseInt(arg || "24", 10);
       const hours = Number.isFinite(rawHours) ? Math.max(1, Math.min(336, rawHours)) : 24;
-      const r = await dispatchWorkflow(env, {
+      await dispatchWithProgress(env, token, replyChatId, `<b>📊 Menyiapkan Digest ${hours} Jam</b>`, {
         send_digest: "true",
         digest_hours: String(hours),
-        report_chat_id: String(replyChatId),
       });
-      reply = r.ok
-        ? `📊 Menyiapkan digest <b>${hours} jam</b> terakhir...`
-        : `⚠️ Gagal memicu digest (HTTP ${r.status || "?"}).`;
+      reply = "";
+    } else if (cmd === "jobs" || cmd === "queue") {
+      const runs = await loadRecentRuns(env);
+      if (runs.length === 0) {
+        reply = "ℹ️ Tidak ada data job GitHub Actions (cek <code>GH_TOKEN</code>).";
+      } else {
+        const lines = ["<b>⚙️ Antrean &amp; Status Job Terbaru</b>"];
+        for (const run of runs) {
+          const st = run.status === "completed" ? run.conclusion : run.status;
+          const icon =
+            run.status === "queued"
+              ? "⏳"
+              : run.status === "in_progress"
+                ? "🔄"
+                : run.conclusion === "success"
+                  ? "✅"
+                  : run.conclusion === "failure"
+                    ? "❌"
+                    : "⚪";
+          const created = run.created_at ? formatWibTime(new Date(run.created_at)).slice(-12) : "-";
+          lines.push(`${icon} <b>${escapeHtml(run.name || "Workflow")}</b> · <code>${escapeHtml(st)}</code> · ${escapeHtml(created)}`);
+        }
+        reply = lines.join("\n");
+      }
     } else if (cmd === "archive") {
       const parts = arg.split(/\s+/).filter(Boolean);
       const sub = (parts[0] || "status").toLowerCase();
@@ -531,8 +600,11 @@ export default {
           reply = "Format: <code>/archive &lt;both|idolfap|idolfake&gt; &lt;dari&gt; &lt;sampai&gt; [max]</code>\nContoh: <code>/archive both 2 5 60</code>";
         } else {
           const safeTo = Math.min(pageTo, pageFrom + 9);
-          const r = await dispatchWorkflow(
+          await dispatchWithProgress(
             env,
+            token,
+            replyChatId,
+            `📦 <b>Backfill Old Media (${escapeHtml(site)} · hal ${pageFrom}–${safeTo})</b>`,
             {
               site,
               page_from: String(pageFrom),
@@ -542,9 +614,7 @@ export default {
             },
             "backfill-archive.yml",
           );
-          reply = r.ok
-            ? `📦 Backfill arsip dipicu: <b>${escapeHtml(site)}</b> halaman <code>${pageFrom}–${safeTo}</code>.`
-            : `⚠️ Gagal memicu workflow arsip (HTTP ${r.status || "?"}).`;
+          reply = "";
         }
       }
     } else if (cmd === "status") {

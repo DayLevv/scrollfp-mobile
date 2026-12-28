@@ -36,6 +36,8 @@ function parseArgs(argv) {
     maxPosts: Math.max(1, Number(process.env.MAX_POSTS || 60) || 60),
     delayMs: Math.max(800, Number(process.env.DELAY_MS || 1500) || 1500),
     resetChannel: process.env.RESET_CHANNEL === "true",
+    reportChatId: String(process.env.REPORT_CHAT_ID || "").trim().replace(/\s+/g, ""),
+    progressMsgId: Number(process.env.PROGRESS_MSG_ID || 0) || 0,
     dryRun: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -48,6 +50,8 @@ function parseArgs(argv) {
     else if (a === "--max-posts" && argv[i + 1]) args.maxPosts = Math.max(1, Number(argv[++i]) || 60);
     else if (a === "--delay-ms" && argv[i + 1]) args.delayMs = Math.max(800, Number(argv[++i]) || 1500);
     else if (a === "--reset-channel") args.resetChannel = true;
+    else if (a === "--report-chat-id" && argv[i + 1]) args.reportChatId = argv[++i];
+    else if (a === "--progress-msg-id" && argv[i + 1]) args.progressMsgId = Number(argv[++i]) || 0;
     else if (a === "--dry-run") args.dryRun = true;
   }
   if (args.pageTo < args.pageFrom) args.pageTo = args.pageFrom;
@@ -507,6 +511,31 @@ async function run() {
   let totalSkipped = 0;
   let stoppedEarly = false;
 
+  const renderBar = (pct) => {
+    const c = Math.max(0, Math.min(100, Math.round(Number(pct) || 0)));
+    const f = Math.round(c / 10);
+    return `${"▰".repeat(f)}${"▱".repeat(10 - f)}`;
+  };
+  let lastProgressAt = 0;
+  const updateArchiveProgress = async (pct, statusLine, force = false) => {
+    if (args.dryRun || !args.reportChatId || !args.progressMsgId) return;
+    const nowMs = Date.now();
+    if (!force && nowMs - lastProgressAt < 4000) return;
+    lastProgressAt = nowMs;
+    await tgCall(baseApi, "editMessageText", {
+      chat_id: args.reportChatId,
+      message_id: args.progressMsgId,
+      text: [
+        `📦 <b>Backfill Old Media (${escapeHtml(args.site)} · hal ${args.pageFrom}–${args.pageTo})</b>`,
+        `<code>${renderBar(pct)}</code> <b>${Math.round(pct)}%</b>`,
+        statusLine,
+      ].join("\n"),
+      parse_mode: "HTML",
+      disable_web_page_preview: true,
+    }).catch(() => {});
+  };
+  await updateArchiveProgress(15, "<i>Mengambil daftar halaman arsip...</i>", true);
+
   for (const site of selectedSites) {
     const host = site.host.toLowerCase();
     const cookie = site.cookieEnv ? String(process.env[site.cookieEnv] || "").trim() : "";
@@ -573,6 +602,8 @@ async function run() {
         sentList.unshift(idKey);
         if (sentList.length > 2500) sentList.length = 2500;
         console.log(`[sent:${r.mode}] ${host} #${post.id} [${post.status}] ${post.title}`);
+        const pct = 20 + Math.round((totalSent / Math.max(1, args.maxPosts)) * 75);
+        await updateArchiveProgress(pct, `<i>Terkirim <b>${totalSent}/${args.maxPosts}</b> · dilewati <b>${totalSkipped}</b> · situs: <code>${escapeHtml(host)}</code></i>`);
       } else {
         console.error(`[fail] ${host} #${post.id}`);
       }
@@ -591,13 +622,16 @@ async function run() {
   state.sentIdsByChat[chatKey] = sentList;
   if (!args.dryRun) {
     writeJson(args.state, state);
+    const summaryText = [
+      `📦 <b>Backfill Old Media selesai</b>`,
+      `<code>${renderBar(100)}</code> <b>100%</b>`,
+      `Site: <b>${escapeHtml(args.site)}</b> · Hal: <code>${args.pageFrom}–${args.pageTo}</code>`,
+      `Terkirim: <b>${totalSent}</b> · Dilewati (duplikat/filter): <b>${totalSkipped}</b>${stoppedEarly ? "\n<i>Berhenti di batas max_posts — jalankan lagi untuk lanjut!</i>" : ""}`,
+    ].join("\n");
+    await updateArchiveProgress(100, `✅ Selesai — terkirim <b>${totalSent}</b>, dilewati <b>${totalSkipped}</b>`, true);
     await tgCall(baseApi, "sendMessage", {
       chat_id: oldMediaChatId,
-      text: [
-        `📦 <b>Backfill Old Media selesai</b>`,
-        `Site: <b>${escapeHtml(args.site)}</b> · Hal: <code>${args.pageFrom}–${args.pageTo}</code>`,
-        `Terkirim: <b>${totalSent}</b> · Dilewati (duplikat/filter): <b>${totalSkipped}</b>${stoppedEarly ? "\n<i>Berhenti di batas max_posts — jalankan lagi untuk lanjut!</i>" : ""}`,
-      ].join("\n"),
+      text: summaryText,
       parse_mode: "HTML",
       disable_web_page_preview: true,
     });
