@@ -943,7 +943,10 @@ export function buildPostMessage(
     .map((t) => escapeHtml(typeof t === "string" ? t.trim() : String(t.label).trim()))
     .filter(Boolean);
 
+  const hasFav = Array.isArray(matchedTags) && matchedTags.length > 0;
+  const favNames = hasFav ? escapeHtml(matchedTags.map((t) => String(t).toUpperCase()).join(", ")) : "";
   const lines = [
+    ...(hasFav ? [`💖 ━━━ <b>FAVORIT · ${favNames}</b> ━━━`] : []),
     `${kindEmoji} <b>[${escapeHtml(kindBadge)}]</b>  <b>${escapeHtml(post.title || post.id)}</b>`,
     "",
   ];
@@ -969,10 +972,6 @@ export function buildPostMessage(
   if (post.likes) statBits.push(`♥ <b>${escapeHtml(post.likes)}</b>`);
   if (statBits.length > 0) {
     lines.push(statBits.join("  ·  "));
-  }
-
-  if (Array.isArray(matchedTags) && matchedTags.length > 0) {
-    lines.push(`⭐ <b>Match:</b> <code>${escapeHtml(matchedTags.join(", "))}</code>`);
   }
 
   if (otherTags.length > 0 && maxTags > 0) {
