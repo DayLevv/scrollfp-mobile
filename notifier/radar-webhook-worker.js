@@ -259,24 +259,31 @@ function isWatchItemSelected(entry, prefs) {
   return parts.some((p) => flatSet.has(p));
 }
 
-function buildWatchPickerKeyboard(cats, prefs) {
+function buildWatchPickerKeyboard(cats, prefs, copiedRange = null) {
   const rows = [];
   let idx = 0;
   const pushSection = (header, items) => {
     if (!items || items.length === 0) return;
-    rows.push([{ text: header, callback_data: "noop" }]);
-    for (const item of items) {
+    for (let i = 0; i < items.length; i++) {
+      const item = items[i];
       const checked = isWatchItemSelected(item, prefs);
-      rows.push([{ text: `${checked ? "✅" : "⬜"} ${item}`, callback_data: `wt:${idx}` }]);
+      rows.push([
+        { text: i === 0 ? header : "↳", callback_data: "noop" },
+        { text: `${checked ? "✅" : "⬜"} ${item}`, callback_data: `wt:${idx}` },
+      ]);
       idx++;
     }
   };
   pushSection("👥 Grup", cats.groups);
   pushSection("👤 Member", cats.members);
   pushSection("🎨 Kreator", cats.creators);
+  const rangeSuffix =
+    copiedRange && copiedRange.firstId && copiedRange.count > 0
+      ? `:${copiedRange.firstId}:${Math.min(100, copiedRange.count)}`
+      : "";
   rows.push([
-    { text: "💾 Simpan Pilihan", callback_data: "ws" },
-    { text: "✖ Tutup", callback_data: "del" },
+    { text: "💾 Simpan Pilihan", callback_data: `ws${rangeSuffix}` },
+    { text: "✖ Tutup", callback_data: `del${rangeSuffix}` },
   ]);
   return rows;
 }
@@ -328,7 +335,9 @@ function parsePickerStateFromMarkup(replyMarkup) {
   let section = "";
   const items = [];
   for (const row of rows) {
-    for (const btn of row || []) {
+    if (!Array.isArray(row)) continue;
+    // Support both 2-column layout ([label, toggle]) and legacy stacked layout.
+    for (const btn of row) {
       const cb = String(btn?.callback_data || "");
       const txt = String(btn?.text || "").trim();
       if (cb === "noop") {
@@ -343,6 +352,27 @@ function parsePickerStateFromMarkup(replyMarkup) {
     }
   }
   return items;
+}
+
+async function deleteCopiedMediaRange(token, chatId, rangeSuffix, fallbackReplyMsgId) {
+  if (!chatId) return;
+  if (rangeSuffix) {
+    const [firstStr, countStr] = rangeSuffix.split(":");
+    const firstId = parseInt(firstStr || "", 10);
+    const count = Math.max(1, Math.min(100, parseInt(countStr || "1", 10) || 1));
+    if (Number.isFinite(firstId) && firstId > 0) {
+      if (count === 1) {
+        await tgCall(token, "deleteMessage", { chat_id: chatId, message_id: firstId }).catch(() => {});
+      } else {
+        const ids = Array.from({ length: count }, (_, i) => firstId + i);
+        await tgCall(token, "deleteMessages", { chat_id: chatId, message_ids: ids }).catch(() => {});
+      }
+      return;
+    }
+  }
+  if (fallbackReplyMsgId) {
+    await tgCall(token, "deleteMessage", { chat_id: chatId, message_id: fallbackReplyMsgId }).catch(() => {});
+  }
 }
 
 async function loadNotifierState(env) {
@@ -625,19 +655,25 @@ export default {
       } else if (data === "wopen" || data.startsWith("wp:")) {
         const targetDm = cq.from?.id || cqChat?.id;
         const sourceText = cqMsg?.reply_to_message?.caption || cqMsg?.reply_to_message?.text || cqMsg?.caption || cqMsg?.text || "";
-        const cats = data === "wopen"
-          ? parseWatchCategoriesFromPostText(sourceText)
-          : {
-              groups: [],
-              members: data.slice(3).split("|").map((s) => s.trim()).filter((s) => s.length >= 2),
-              creators: [],
-            };
+        // Always parse full caption text when available so legacy wp: buttons still group into Grup / Member (paired) / Kreator.
+        const parsedFromText = parseWatchCategoriesFromPostText(sourceText);
+        const parsedTotal = parsedFromText.groups.length + parsedFromText.members.length + parsedFromText.creators.length;
+        const cats = parsedTotal > 0
+          ? parsedFromText
+          : data.startsWith("wp:")
+            ? {
+                groups: [],
+                members: data.slice(3).split("|").map((s) => s.trim()).filter((s) => s.length >= 2),
+                creators: [],
+              }
+            : parsedFromText;
         const total = cats.groups.length + cats.members.length + cats.creators.length;
         if (total === 0) {
           await answer("Tidak ada tag grup/member/kreator yang terdeteksi pada post ini.", true);
         } else {
           const prefs = await loadPrefs(env);
           let replyToCopiedId = undefined;
+          let copiedRange = null;
           const albumRange = extractAlbumRangeFromMarkup(cqMsg?.reply_markup);
           if (cqChat?.id && targetDm) {
             if (albumRange) {
@@ -649,6 +685,7 @@ export default {
               });
               if (cpAlbum?.ok && Array.isArray(cpAlbum.result) && cpAlbum.result[0]?.message_id) {
                 replyToCopiedId = cpAlbum.result[0].message_id;
+                copiedRange = { firstId: replyToCopiedId, count: cpAlbum.result.length };
               }
             } else if (cqMsg?.message_id) {
               const cpSingle = await tgCall(token, "copyMessage", {
@@ -658,10 +695,11 @@ export default {
               });
               if (cpSingle?.ok && cpSingle.result?.message_id) {
                 replyToCopiedId = cpSingle.result.message_id;
+                copiedRange = { firstId: replyToCopiedId, count: 1 };
               }
             }
           }
-          const kb = buildWatchPickerKeyboard(cats, prefs);
+          const kb = buildWatchPickerKeyboard(cats, prefs, copiedRange);
           const sent = await tgCall(token, "sendMessage", {
             chat_id: targetDm,
             text: [
@@ -676,7 +714,11 @@ export default {
             reply_markup: { inline_keyboard: kb },
           });
           if (sent?.ok) {
-            await answer("👆 Watch Picker dibuka di DM @ScrollFapRadarBot!");
+            const botUsername = String(env.TG_RADAR_BOT_USERNAME || "ScrollFapRadarBot").replace(/^@/, "");
+            await tgCall(token, "answerCallbackQuery", {
+              callback_query_id: cqId,
+              url: `https://t.me/${botUsername}`,
+            });
           } else {
             await answer("Mulai DM @ScrollFapRadarBot dulu lalu coba lagi.", true);
           }
@@ -701,7 +743,8 @@ export default {
         } else {
           await answer("Tombol tidak ditemukan.", true);
         }
-      } else if (data === "ws") {
+      } else if (data === "ws" || data.startsWith("ws:")) {
+        const rangeSuffix = data.startsWith("ws:") ? data.slice(3) : "";
         const items = parsePickerStateFromMarkup(cqMsg?.reply_markup);
         if (items.length === 0) {
           await answer("Daftar pilihan kosong.", true);
@@ -745,6 +788,7 @@ export default {
           if (!saved) {
             await answer("Gagal menyimpan RADAR_PREFS.", true);
           } else {
+            await deleteCopiedMediaRange(token, cqChat?.id, rangeSuffix, cqMsg?.reply_to_message?.message_id);
             const summary = ["<b>✅ Watchlist diperbarui!</b>"];
             if (added.length > 0) summary.push(`➕ Ditambah: ${escapeHtml(added.join(", "))}`);
             if (removed.length > 0) summary.push(`➖ Dihapus: ${escapeHtml(removed.join(", "))}`);
@@ -757,10 +801,7 @@ export default {
               parse_mode: "HTML",
               disable_web_page_preview: true,
               reply_markup: {
-                inline_keyboard: [[
-                  { text: "↩️ Pilih Lagi", callback_data: "wr" },
-                  { text: "✖ Tutup", callback_data: "del" },
-                ]],
+                inline_keyboard: [[{ text: "✖ Tutup", callback_data: "del" }]],
               },
             });
             await answer(changed ? "✅ Watchlist disimpan!" : "Tidak ada perubahan.");
@@ -823,11 +864,13 @@ export default {
             !saved,
           );
         }
-      } else if (data === "del") {
+      } else if (data === "del" || data.startsWith("del:")) {
+        const rangeSuffix = data.startsWith("del:") ? data.slice(4) : "";
+        await deleteCopiedMediaRange(token, cqChat?.id, rangeSuffix, cqMsg?.reply_to_message?.message_id);
         if (cqChat?.id && cqMsg?.message_id) {
           await tgCall(token, "deleteMessage", { chat_id: cqChat.id, message_id: cqMsg.message_id });
         }
-        await answer("Ditutup.");
+        await answer("Ditutup & media dihapus.");
       } else if (data.startsWith("wl:")) {
         const term = data.slice(3).trim().toLowerCase();
         if (term.length < 2) {
