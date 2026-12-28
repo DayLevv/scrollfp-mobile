@@ -379,6 +379,71 @@ export default {
             await answer(`Gagal simpan: ${cp?.description || "cek akses admin bot"}`, true);
           }
         }
+      } else if (data.startsWith("wp:")) {
+        const names = data
+          .slice(3)
+          .split("|")
+          .map((s) => s.trim())
+          .filter((s) => s.length >= 2);
+        if (names.length === 0) {
+          await answer("Daftar aktor kosong.", true);
+        } else {
+          const rows = names.map((n) => {
+            const cb = `wl:${n.toLowerCase()}`;
+            return [{ text: `⭐ ${n}`, callback_data: cb.slice(0, 64) }];
+          });
+          const allCb = `wla:${names.map((n) => n.toLowerCase()).join("|")}`;
+          if (allCb.length <= 64) {
+            rows.push([{ text: "⭐ Watch Semua", callback_data: allCb }]);
+          }
+          rows.push([{ text: "✖ Tutup", callback_data: "del" }]);
+          const targetDm = cq.from?.id || cqChat?.id;
+          const sent = await tgCall(token, "sendMessage", {
+            chat_id: targetDm,
+            text: "<b>⭐ Pilih Aktor / Idol untuk ditambahkan ke Watchlist:</b>",
+            parse_mode: "HTML",
+            reply_markup: { inline_keyboard: rows },
+          });
+          if (sent?.ok) {
+            await answer("👆 Pilih aktor yang mau di-watch di DM @ScrollFapRadarBot!");
+          } else {
+            await answer(`Mulai DM @ScrollFapRadarBot dulu lalu coba lagi.`, true);
+          }
+        }
+      } else if (data.startsWith("wla:")) {
+        const additions = data
+          .slice(4)
+          .split("|")
+          .map((s) => s.trim().toLowerCase())
+          .filter((s) => s.length >= 2);
+        if (additions.length === 0) {
+          await answer("Daftar tidak valid.", true);
+        } else {
+          const prefs = await loadPrefs(env);
+          const set = new Set(prefs.watchlist || []);
+          let addedCount = 0;
+          for (const a of additions) {
+            if (!set.has(a)) {
+              set.add(a);
+              addedCount++;
+            }
+          }
+          prefs.watchlist = [...set];
+          const saved = addedCount === 0 ? true : await savePrefs(env, prefs);
+          await answer(
+            !saved
+              ? "Gagal menyimpan RADAR_PREFS."
+              : addedCount === 0
+                ? "Semua aktor sudah ada di watchlist."
+                : `⭐ ${addedCount} aktor ditambahkan ke watchlist!`,
+            !saved,
+          );
+        }
+      } else if (data === "del") {
+        if (cqChat?.id && cqMsg?.message_id) {
+          await tgCall(token, "deleteMessage", { chat_id: cqChat.id, message_id: cqMsg.message_id });
+        }
+        await answer("Ditutup.");
       } else if (data.startsWith("wl:")) {
         const term = data.slice(3).trim().toLowerCase();
         if (term.length < 2) {

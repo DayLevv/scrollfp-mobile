@@ -821,6 +821,25 @@ function parseIsoTimestamp(raw) {
   return new Date(ms).toISOString();
 }
 
+function parseRelativeTimestamp(raw, nowMs = Date.now()) {
+  const m = String(raw || "").match(
+    /\b(\d+)\s*(sec(?:ond)?s?|min(?:ute)?s?|hours?|hrs?|days?|weeks?|months?|years?)\s+ago\b/i,
+  );
+  if (!m) return "";
+  const n = Number(m[1]);
+  if (!Number.isFinite(n) || n < 0) return "";
+  const unit = m[2].toLowerCase();
+  let ms = 0;
+  if (unit.startsWith("sec")) ms = n * 1000;
+  else if (unit.startsWith("min")) ms = n * 60 * 1000;
+  else if (unit.startsWith("h")) ms = n * 3600 * 1000;
+  else if (unit.startsWith("d")) ms = n * 86400 * 1000;
+  else if (unit.startsWith("w")) ms = n * 7 * 86400 * 1000;
+  else if (unit.startsWith("mo")) ms = n * 30 * 86400 * 1000;
+  else if (unit.startsWith("y")) ms = n * 365 * 86400 * 1000;
+  return new Date(nowMs - ms).toISOString();
+}
+
 export function extractPublishedAtFromHtml(html) {
   const src = String(html || "");
   if (!src) return "";
@@ -857,6 +876,48 @@ export function extractPublishedAtFromHtml(html) {
   if (dm) {
     const iso = parseIsoTimestamp(dm[1] || dm[2]);
     if (iso) return iso;
+  }
+  // Fallback: inner text of <time>...</time> or elements with date/upload/time class
+  const taggedCandidates = [];
+  const timeBodyRe = /<time\b[^>]*>([\s\S]*?)<\/time>/gi;
+  let m;
+  while ((m = timeBodyRe.exec(src)) !== null && taggedCandidates.length < 6) {
+    taggedCandidates.push(stripTags(m[1]));
+  }
+  const classDateRe = /<(?:span|div|p|li|small|em|a)\b[^>]*class\s*=\s*["'][^"']*(?:date|time|upload|posted|created|added|meta-date|post-date)[^"']*["'][^>]*>([\s\S]*?)<\/(?:span|div|p|li|small|em|a)>/gi;
+  while ((m = classDateRe.exec(src)) !== null && taggedCandidates.length < 15) {
+    const txt = stripTags(m[1]);
+    if (txt && txt.length <= 80) taggedCandidates.push(txt);
+  }
+  for (const text of taggedCandidates) {
+    const isoDirect = parseIsoTimestamp(text);
+    if (isoDirect) return isoDirect;
+    const rel = parseRelativeTimestamp(text);
+    if (rel) return rel;
+    const isoSub = text.match(/\b(\d{4}-\d{2}-\d{2}(?:[ T]\d{2}:\d{2}(?::\d{2})?)?)\b/);
+    if (isoSub) {
+      const iso = parseIsoTimestamp(isoSub[1]);
+      if (iso) return iso;
+    }
+    const engSub = text.match(
+      /\b((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{1,2},?\s+\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?|\d{1,2}\s+(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+\d{4}(?:\s+\d{1,2}:\d{2}(?::\d{2})?)?)\b/i,
+    );
+    if (engSub) {
+      const iso = parseIsoTimestamp(engSub[1]);
+      if (iso) return iso;
+    }
+    const dmySub = text.match(/\b(\d{1,2})[./](\d{1,2})[./](\d{4})(?:\s+(\d{1,2}:\d{2}(?::\d{2})?))?\b/);
+    if (dmySub) {
+      const [, dd, mm, yyyy, hhmm] = dmySub;
+      const iso = parseIsoTimestamp(`${yyyy}-${mm.padStart(2, "0")}-${dd.padStart(2, "0")}T${hhmm || "00:00:00"}Z`);
+      if (iso) return iso;
+    }
+  }
+  // Last-resort: relative time phrase anywhere in main page (e.g. "Uploaded 2 hours ago" / "Posted 3 days ago")
+  const relPhrase = src.match(/(?:uploaded|posted|added|published|created)[^<]{0,24}\b(\d+\s*(?:sec(?:ond)?s?|min(?:ute)?s?|hours?|hrs?|days?|weeks?|months?|years?)\s+ago)\b/i);
+  if (relPhrase) {
+    const rel = parseRelativeTimestamp(relPhrase[1]);
+    if (rel) return rel;
   }
   return "";
 }
@@ -1279,15 +1340,74 @@ async function prepareVideoPayload(videoUrl, referer, cookie) {
   return { ok: true, ...processed };
 }
 
-function pickWatchTermForButton(post) {
+const ACTOR_TAG_NOISE_RE =
+  /^(?:fuck(?:ing)?|interracial|blowjob|bj|deepthroat|cumshot|cum|creampie|anal|hardcore|rough|softcore|pov|hd|4k|uhd|vr|ai|fake|deepfake|kpop|k-pop|idol|idols|korean|japanese|chinese|asian|western|nsfw|leaked?|leak|exclusive|public|private|hidden|hot|sexy|nude|naked|pussy|ass|butt|tits|boobs|breasts?|feet|foot|thighs?|legs?|lips?|mouth|tongue|face|body|bikini|lingerie|dress|skirt|outfit|fancam|cam|live|clip|short|full|part|edit|compilation|mix|remix|tribute|pmv|hmv|mv|teaser|trailer|behind|backstage|selfie|mirror|shower|bath|bed|bedroom|car|outdoor|indoor|solo|duo|group|lesbian|threesome|orgy|bukkake|gangbang|bdsm|bondage|spank|kiss|dance|dancing|twerk|masturbat\w*|squirt\w*|handjob|footjob|titjob|boobjob|rimjob|dildo|vibrator|toy|toys|sex|porn|xxx|erotic|hot|cute|pretty|gorgeous|beautiful|uncensored|censored|sub|eng|raw|new|old|top|best|viral|trending|bonus|extra|vip|premium|pack|set|collection|archive|video|videos|photo|photos|image|images|gif|gallery|post|update)$/i;
+
+function pickActorTermsForWatch(post) {
   const rawTags = Array.isArray(post?.tags) ? post.tags : [];
-  const author = rawTags.find((t) => t && typeof t === "object" && t.isAuthor && t.label);
-  const firstTag = rawTags.find((t) => (typeof t === "string" ? t.trim() : t?.label));
-  const candidate = author?.label || (typeof firstTag === "string" ? firstTag : firstTag?.label) || "";
-  const clean = String(candidate).trim().toLowerCase().replace(/[:\r\n]/g, " ").trim();
-  if (clean.length < 2) return "";
-  if (Buffer.byteLength(`wl:${clean}`, "utf8") <= 64) return clean;
-  return "";
+  // Strictly exclude uploader/creator tags (isAuthor === true)
+  const nonAuthor = rawTags
+    .filter((t) => {
+      if (typeof t === "string") return Boolean(t.trim());
+      return Boolean(t && t.label && !t.isAuthor);
+    })
+    .map((t) => (typeof t === "string" ? t.trim() : String(t.label).trim()))
+    .filter(Boolean);
+
+  const latinClean = [];
+  const otherClean = [];
+  for (const tag of nonAuthor) {
+    const clean = tag.replace(/[:|\r\n]/g, " ").replace(/\s+/g, " ").trim();
+    if (clean.length < 2) continue;
+    if (TAG_NOISE_RE.test(clean) || ACTOR_TAG_NOISE_RE.test(clean)) continue;
+    const hasLatin = /[A-Za-z]/.test(clean);
+    const hasNonLatin = /[\u1100-\u11FF\u3040-\u30FF\u3130-\u318F\u4E00-\u9FFF\uAC00-\uD7AF]/.test(clean);
+    if (hasLatin && !hasNonLatin) {
+      // Skip ALL-CAPS short acronyms when likely group tags if mixed-case names exist later
+      latinClean.push(clean);
+    } else if (!hasLatin && hasNonLatin) {
+      otherClean.push(clean);
+    }
+  }
+
+  // Prefer mixed-case proper names (e.g. "Chowon", "Karina", "Han Cho-won") over ALL-CAPS group tags ("LIGHTSUM")
+  const mixedCase = latinClean.filter((t) => /[a-z]/.test(t) && /[A-Z]/.test(t));
+  const pool = mixedCase.length > 0 ? mixedCase : latinClean.length > 0 ? latinClean : otherClean;
+
+  // Deduplicate exact & space/hyphen variants (e.g. "Chowon" vs "Han Cho-won" stays if distinct; identical normalized drops)
+  const out = [];
+  const seen = new Set();
+  for (const term of pool) {
+    const norm = term.toLowerCase().replace(/[^a-z0-9\uAC00-\uD7AF]+/g, "");
+    if (!norm || seen.has(norm)) continue;
+    seen.add(norm);
+    out.push(term);
+    if (out.length >= 6) break;
+  }
+
+  // If both "Chowon" and "Han Cho-won" exist, keep the shorter stage name first so the button stays crisp.
+  return out.filter((term, idx) => {
+    const norm = term.toLowerCase().replace(/[^a-z0-9]+/g, "");
+    if (!norm) return true;
+    return !out.some((other, oIdx) => {
+      if (oIdx === idx) return false;
+      const oNorm = other.toLowerCase().replace(/[^a-z0-9]+/g, "");
+      return oNorm && oNorm.length < norm.length && norm.includes(oNorm);
+    });
+  });
+}
+
+function packWatchPickerCallback(terms) {
+  const packed = [];
+  for (const t of terms) {
+    const candidate = `wp:${[...packed, t].join("|")}`;
+    if (Buffer.byteLength(candidate, "utf8") <= 64) {
+      packed.push(t);
+    } else {
+      break;
+    }
+  }
+  return packed;
 }
 
 function buildPostReplyMarkup(post, { noButton = false, includeActions = true } = {}) {
@@ -1299,9 +1419,23 @@ function buildPostReplyMarkup(post, { noButton = false, includeActions = true } 
   }
   if (includeActions) {
     const actionRow = [{ text: "❤️ Simpan", callback_data: "sv" }];
-    const watchTerm = pickWatchTermForButton(post);
-    if (watchTerm) {
-      actionRow.push({ text: "⭐ Watch", callback_data: `wl:${watchTerm}` });
+    const actorTerms = pickActorTermsForWatch(post);
+    if (actorTerms.length === 1) {
+      const term = actorTerms[0];
+      const cbData = `wl:${term.toLowerCase()}`;
+      if (Buffer.byteLength(cbData, "utf8") <= 64) {
+        const shortTerm = term.length > 14 ? term.slice(0, 13) + "…" : term;
+        actionRow.push({ text: `⭐ Watch: ${shortTerm}`, callback_data: cbData });
+      }
+    } else if (actorTerms.length >= 2) {
+      const packed = packWatchPickerCallback(actorTerms);
+      if (packed.length === 1) {
+        const term = packed[0];
+        const shortTerm = term.length > 14 ? term.slice(0, 13) + "…" : term;
+        actionRow.push({ text: `⭐ Watch: ${shortTerm}`, callback_data: `wl:${term.toLowerCase()}` });
+      } else if (packed.length >= 2) {
+        actionRow.push({ text: `⭐ Watch (${packed.length})`, callback_data: `wp:${packed.join("|")}` });
+      }
     }
     const host = String(post?.host || "").toLowerCase();
     const hostSlug = host.includes("idolfake") ? "fk" : host.includes("idolfap") ? "if" : host.slice(0, 12);
