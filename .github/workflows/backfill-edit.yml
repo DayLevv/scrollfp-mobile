@@ -13,11 +13,6 @@ on:
         required: false
         type: boolean
         default: false
-      send_album_bars:
-        description: "Kirim 1 reply bar tombol inline untuk tiap album lama (sekali saja agar tidak dobel)"
-        required: false
-        type: boolean
-        default: false
 
 permissions:
   contents: read
@@ -49,7 +44,6 @@ jobs:
           RADAR_PREFS: ${{ vars.RADAR_PREFS }}
           FETCH_STATS: ${{ github.event.inputs.fetch_stats || 'true' }}
           REPLACE_GIFS: ${{ github.event.inputs.replace_gifs || 'false' }}
-          SEND_ALBUM_BARS: ${{ github.event.inputs.send_album_bars || 'false' }}
         run: |
           ARGS="--export notifier/backfill-all.json"
           if [ "$FETCH_STATS" = "true" ]; then
@@ -57,8 +51,5 @@ jobs:
           fi
           if [ "$REPLACE_GIFS" = "true" ]; then
             ARGS="$ARGS --replace-gifs"
-          fi
-          if [ "$SEND_ALBUM_BARS" = "true" ]; then
-            ARGS="$ARGS --send-album-bars"
           fi
           node notifier/backfill-edit.mjs $ARGS

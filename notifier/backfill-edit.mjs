@@ -24,7 +24,7 @@ import {
   extractVideoUrlFromHtml,
   matchWatchlist,
   parseListingHtml,
-  sendAlbumActionBar,
+  pickActorTermsForWatch,
 } from "./check-posts.mjs";
 
 dns.setDefaultResultOrder("ipv4first");
@@ -39,7 +39,6 @@ function parseArgs(argv) {
     dryRun: false,
     fetchStats: false,
     replaceGifs: false,
-    sendAlbumBars: false,
     limit: 0,
     delayMs: 1100,
     onlyOld: false,
@@ -51,7 +50,6 @@ function parseArgs(argv) {
     else if (a === "--dry-run") args.dryRun = true;
     else if (a === "--fetch-stats") args.fetchStats = true;
     else if (a === "--replace-gifs") args.replaceGifs = true;
-    else if (a === "--send-album-bars") args.sendAlbumBars = true;
     else if (a === "--only-old") args.onlyOld = true;
     else if (a === "--limit" && argv[i + 1]) args.limit = Number(argv[++i]) || 0;
     else if (a === "--delay-ms" && argv[i + 1]) args.delayMs = Math.max(300, Number(argv[++i]) || 1100);
@@ -497,11 +495,40 @@ async function run() {
       ])];
 
       const hasButton = /^https?:\/\//i.test(post.detail_url || "");
-      const replyMarkup = buildPostReplyMarkup(post, { noButton: false, includeActions: true });
-      const opts = { includeLink: !hasButton, now: item.sentDate, extraNote: item.extraNote || "" };
-      const newText = item.hasMedia
+      const isOldAlbum = item.hasMedia && Number(post.media_count || 1) >= 2 && !item.isAnimation;
+      const botUser = String(process.env.TG_RADAR_BOT_USERNAME || "ScrollFapRadarBot").replace(/^@/, "");
+      const buildAlbumDeepLinks = () => {
+        const links = [];
+        if (hasButton) links.push(`↗️ <a href="${post.detail_url}">Buka</a>`);
+        const absChat = String(ch.chatId || "").replace(/^-/, "");
+        const cnt = Math.min(100, Math.max(2, Number(post.media_count || 2)));
+        if (/^\d+$/.test(absChat) && item.messageId) {
+          links.push(`<a href="https://t.me/${botUser}?start=sva_${absChat}_${item.messageId}_${cnt}">❤️ Simpan</a>`);
+        }
+        const actors = pickActorTermsForWatch(post);
+        if (actors.length > 0) {
+          const slug = actors[0].toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "").slice(0, 40);
+          if (slug.length >= 2) {
+            links.push(`<a href="https://t.me/${botUser}?start=wl_${slug}">⭐ Watch</a>`);
+          }
+        }
+        const hostSlug = String(post.host || "").includes("idolfake") ? "fk" : "if";
+        if (post.id) {
+          links.push(`<a href="https://t.me/${botUser}?start=rf_${hostSlug}_${String(post.id).replace(/[^a-z0-9]/gi, "")}">🔄 Refresh</a>`);
+        }
+        return links.join("  ·  ");
+      };
+      const replyMarkup = isOldAlbum ? undefined : buildPostReplyMarkup(post, { noButton: false, includeActions: true });
+      const opts = { includeLink: !hasButton && !isOldAlbum, now: item.sentDate, extraNote: item.extraNote || "" };
+      let newText = item.hasMedia
         ? buildCaptionSafe(post, mergedMatched, opts)
         : buildPostMessage(post, mergedMatched, opts);
+      if (isOldAlbum) {
+        const dlLine = buildAlbumDeepLinks();
+        if (dlLine && `${newText}\n\n${dlLine}`.length <= 1024) {
+          newText = `${newText}\n\n${dlLine}`;
+        }
+      }
 
       if (args.dryRun) {
         console.log(`[dry-run] ${ch.name} #${item.messageId} ${item.isAnimation && args.replaceGifs ? "[GIF->VIDEO]" : "[CAPTION]"} ${post.host}#${post.id}${mergedMatched.length ? ` [FAV:${mergedMatched.join(",")}]` : ""}`);
@@ -580,12 +607,6 @@ async function run() {
       } else {
         totalFailed++;
         console.error(`[fail] ${ch.name} #${item.messageId}: ${res.data?.description || res.status}`);
-      }
-
-      if (args.sendAlbumBars && item.hasMedia && Number(post.media_count || 1) >= 2 && !item.isAnimation) {
-        const label = post.media_kind === "gallery" ? "Galeri Foto" : "Album Media";
-        await sendAlbumActionBar(baseApi, ch.chatId, post, item.messageId, Number(post.media_count || 2), label);
-        console.log(`[album-bar] ${ch.name} reply->#${item.messageId} (${post.media_count})`);
       }
       await sleep(args.delayMs);
     }

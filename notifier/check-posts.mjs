@@ -1344,7 +1344,7 @@ async function prepareVideoPayload(videoUrl, referer, cookie) {
 const ACTOR_TAG_NOISE_RE =
   /^(?:fuck(?:ing)?|interracial|blowjob|bj|deepthroat|cumshot|cum|creampie|anal|hardcore|rough|softcore|pov|hd|4k|uhd|vr|ai|fake|deepfake|kpop|k-pop|idol|idols|korean|japanese|chinese|asian|western|nsfw|leaked?|leak|exclusive|public|private|hidden|hot|sexy|nude|naked|pussy|ass|butt|tits|boobs|breasts?|feet|foot|thighs?|legs?|lips?|mouth|tongue|face|body|bikini|lingerie|dress|skirt|outfit|fancam|cam|live|clip|short|full|part|edit|compilation|mix|remix|tribute|pmv|hmv|mv|teaser|trailer|behind|backstage|selfie|mirror|shower|bath|bed|bedroom|car|outdoor|indoor|solo|duo|group|lesbian|threesome|orgy|bukkake|gangbang|bdsm|bondage|spank|kiss|dance|dancing|twerk|masturbat\w*|squirt\w*|handjob|footjob|titjob|boobjob|rimjob|dildo|vibrator|toy|toys|sex|porn|xxx|erotic|hot|cute|pretty|gorgeous|beautiful|uncensored|censored|sub|eng|raw|new|old|top|best|viral|trending|bonus|extra|vip|premium|pack|set|collection|archive|video|videos|photo|photos|image|images|gif|gallery|post|update)$/i;
 
-function pickActorTermsForWatch(post) {
+export function pickActorTermsForWatch(post) {
   const rawTags = Array.isArray(post?.tags) ? post.tags : [];
   // Strictly exclude uploader/creator tags (isAuthor === true)
   const nonAuthor = rawTags

@@ -539,8 +539,61 @@ export default {
     const replyChatId = msg.chat.id;
     let reply = "";
 
-    if (cmd === "help" || cmd === "start") {
+    if (cmd === "help" || (cmd === "start" && !arg)) {
       reply = buildHelpText();
+    } else if (cmd === "start" && arg) {
+      if (arg.startsWith("sva_")) {
+        const [, absChat, firstStr, countStr] = arg.split("_");
+        const firstId = parseInt(firstStr || "", 10);
+        const count = Math.max(1, Math.min(100, parseInt(countStr || "1", 10) || 1));
+        const saveChatId = String(env.TG_SAVE_CHAT_ID || env.TG_CHAT_ID || "").trim();
+        const saveToken = cleanToken(env.TG_SAVE_BOT_TOKEN) || token;
+        if (!saveChatId) {
+          reply = "⚠️ Set <code>TG_SAVE_CHAT_ID</code> di Worker Cloudflare dulu.";
+        } else if (!/^\d+$/.test(absChat || "") || !Number.isFinite(firstId) || firstId <= 0) {
+          reply = "⚠️ Link simpan album tidak valid.";
+        } else {
+          const ids = Array.from({ length: count }, (_, i) => firstId + i);
+          const cp = await tgCall(saveToken, "copyMessages", {
+            chat_id: saveChatId,
+            from_chat_id: `-${absChat}`,
+            message_ids: ids,
+          });
+          reply = cp?.ok
+            ? `❤️ Seluruh album (<b>${ids.length} media</b>) disimpan ke <b>Scroll Fap Save</b>!`
+            : `⚠️ Gagal simpan album: ${escapeHtml(cp?.description || "cek akses admin bot")}`;
+        }
+      } else if (arg.startsWith("wl_")) {
+        const term = arg.slice(3).replace(/_/g, " ").trim().toLowerCase();
+        if (term.length < 2) {
+          reply = "⚠️ Tag tidak valid.";
+        } else {
+          const prefs = await loadPrefs(env);
+          const set = new Set(prefs.watchlist || []);
+          const already = set.has(term);
+          if (!already) set.add(term);
+          prefs.watchlist = [...set];
+          const saved = already ? true : await savePrefs(env, prefs);
+          reply = !saved
+            ? "⚠️ Gagal menyimpan <code>RADAR_PREFS</code>."
+            : already
+              ? `⭐ <b>${escapeHtml(term)}</b> sudah ada di watchlist.`
+              : `⭐ <b>${escapeHtml(term)}</b> ditambahkan ke watchlist!`;
+        }
+      } else if (arg.startsWith("rf_")) {
+        const [, hostSlug, postId] = arg.split("_");
+        const host = hostSlug === "fk" ? "idolfake.org" : hostSlug === "if" ? "idolfap.com" : "";
+        if (!host || !postId) {
+          reply = "⚠️ Link refresh tidak valid.";
+        } else {
+          const r = await dispatchWorkflow(env, { refresh_post: `${host}:${postId}` });
+          reply = r.ok
+            ? `🔄 Refresh statistik <code>${escapeHtml(host)} #${escapeHtml(postId)}</code> dipicu (~30–60 dtk).`
+            : `⚠️ Gagal memicu refresh (HTTP ${r.status || "?"}).`;
+        }
+      } else {
+        reply = buildHelpText();
+      }
     } else if (cmd === "tags" || cmd === "watchlist") {
       const prefs = await loadPrefs(env);
       const wl = prefs.watchlist || [];
