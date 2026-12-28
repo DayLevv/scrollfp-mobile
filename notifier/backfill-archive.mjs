@@ -493,6 +493,7 @@ async function run() {
     statuses: state.hideUnpublic ? baseStatuses.filter((s) => s !== "unpublic") : baseStatuses,
   };
 
+  if (!state.archive || typeof state.archive !== "object") state.archive = {};
   const chatKey = oldMediaChatId || "dry-run";
   if (args.resetChannel) {
     console.log(`[reset] Menghapus riwayat sentIds khusus Old Media (${chatKey})`);
@@ -510,6 +511,8 @@ async function run() {
     const host = site.host.toLowerCase();
     const cookie = site.cookieEnv ? String(process.env[site.cookieEnv] || "").trim() : "";
     const collected = [];
+    let siteSent = 0;
+    let siteLastPage = args.pageFrom - 1;
 
     for (let page = args.pageFrom; page <= args.pageTo; page++) {
       console.log(`[archive] Fetching ${host} page ${page}...`);
@@ -518,6 +521,7 @@ async function run() {
         console.warn(`[warn] ${host} page ${page} gagal / kosong.`);
         continue;
       }
+      siteLastPage = page;
       console.log(`[archive] ${host} page ${page} (${res.url}): ${res.posts.length} post`);
       for (const p of res.posts) {
         if (!collected.some((c) => c.id === p.id)) collected.push(p);
@@ -564,6 +568,7 @@ async function run() {
       const r = await sendArchivePost(baseApi, oldMediaChatId, post, matchedTags.length ? matchedTags : matchWatchlist(post, prefs.watchlist), cookie);
       if (r.ok) {
         totalSent++;
+        siteSent++;
         sentSet.add(idKey);
         sentList.unshift(idKey);
         if (sentList.length > 2500) sentList.length = 2500;
@@ -573,6 +578,13 @@ async function run() {
       }
       await sleep(args.delayMs);
     }
+    const prevArch = state.archive[host] && typeof state.archive[host] === "object" ? state.archive[host] : {};
+    state.archive[host] = {
+      lastPage: Math.max(Number(prevArch.lastPage || 0), siteLastPage),
+      sentCount: siteSent,
+      totalSent: Number(prevArch.totalSent || 0) + siteSent,
+      updatedAt: new Date().toISOString(),
+    };
     if (stoppedEarly) break;
   }
 

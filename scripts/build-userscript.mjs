@@ -52,6 +52,7 @@ const userscript = `// ==UserScript==
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      api.telegram.org
+// @connect      *.workers.dev
 // ==/UserScript==
 
 /*
@@ -764,6 +765,74 @@ ${viewerCode}
       } catch (err) {
         alert("Error Tes Kirim HP: " + (err && err.message ? err.message : err));
       }
+    });
+
+    GM_registerMenuCommand("⭐ Sinkron Watchlist (Radar Worker)", async () => {
+      try {
+        const SYNC_KEY = "scrollfp_radar_sync_cfg";
+        const cur = getJson(SYNC_KEY, { workerUrl: "", secret: "", watchlist: [], mode: "all" });
+        const rawUrl = prompt("URL Cloudflare Worker Radar (contoh: https://xxx.workers.dev):", cur.workerUrl || "");
+        if (rawUrl === null) return;
+        const workerUrl = rawUrl.trim().replace(/\/+$/, "");
+        if (!workerUrl) {
+          setJson(SYNC_KEY, { workerUrl: "", secret: "", watchlist: [], mode: "all" });
+          alert("Sinkronisasi Radar Worker dihapus.");
+          return;
+        }
+        const rawSecret = prompt("SYNC_SECRET / WEBHOOK_SECRET:", cur.secret || "");
+        if (rawSecret === null) return;
+        const secret = rawSecret.trim();
+        const endpoint = workerUrl + "/api/prefs?secret=" + encodeURIComponent(secret);
+        GM_xmlhttpRequest({
+          method: "GET",
+          url: endpoint,
+          onload: (resp) => {
+            try {
+              const data = JSON.parse(resp.responseText || "{}");
+              if (resp.status >= 200 && resp.status < 300 && data && data.ok) {
+                const wl = Array.isArray(data.watchlist) ? data.watchlist : [];
+                setJson(SYNC_KEY, {
+                  workerUrl,
+                  secret,
+                  watchlist: wl,
+                  mode: data.mode || "all",
+                  hideUnpublic: Boolean(data.hideUnpublic),
+                  updatedAt: new Date().toISOString(),
+                });
+                alert(
+                  "Sinkron berhasil ✅\\nMode: " +
+                    (data.mode || "all") +
+                    "\\nWatchlist (" +
+                    wl.length +
+                    "): " +
+                    (wl.length ? wl.join(", ") : "(kosong)"),
+                );
+              } else {
+                alert("Sinkron gagal (HTTP " + resp.status + "): " + ((data && data.error) || resp.statusText || "error"));
+              }
+            } catch (e) {
+              alert("Respons Worker tidak valid: " + (e && e.message ? e.message : e));
+            }
+          },
+          onerror: () => alert("Gagal menghubungi Worker Cloudflare. Periksa URL & izin @connect."),
+        });
+      } catch (err) {
+        alert("Error Sinkron Watchlist: " + (err && err.message ? err.message : err));
+      }
+    });
+
+    GM_registerMenuCommand("⭐ Lihat Watchlist Tersinkron", () => {
+      const cur = getJson("scrollfp_radar_sync_cfg", { watchlist: [], mode: "all", updatedAt: "" });
+      const wl = Array.isArray(cur.watchlist) ? cur.watchlist : [];
+      alert(
+        "Mode: " +
+          (cur.mode || "all") +
+          "\\nWatchlist (" +
+          wl.length +
+          "): " +
+          (wl.length ? wl.join(", ") : "(kosong)") +
+          (cur.updatedAt ? "\\nTerakhir sync: " + cur.updatedAt : ""),
+      );
     });
 
     GM_registerMenuCommand("♥ Import Template Like (JSON)", () => {

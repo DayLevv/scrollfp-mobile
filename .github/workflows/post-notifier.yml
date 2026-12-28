@@ -30,6 +30,16 @@ on:
         required: false
         type: string
         default: ""
+      send_digest:
+        description: "Kirim ringkasan digest (jumlah post + top rating/likes)"
+        required: false
+        type: boolean
+        default: false
+      digest_hours:
+        description: "Rentang jam digest (24 = harian, 168 = mingguan)"
+        required: false
+        type: string
+        default: "24"
 
 permissions:
   contents: write
@@ -89,6 +99,8 @@ jobs:
           TEST_ALERT: ${{ github.event.inputs.test_alert || 'false' }}
           REPORT_CHAT_ID: ${{ github.event.inputs.report_chat_id || '' }}
           REFRESH_POST: ${{ github.event.inputs.refresh_post || '' }}
+          SEND_DIGEST: ${{ github.event.inputs.send_digest || 'false' }}
+          DIGEST_HOURS: ${{ github.event.inputs.digest_hours || '24' }}
           RADAR_PREFS: ${{ vars.RADAR_PREFS }}
           TG_COMMANDS: ${{ vars.TG_COMMANDS || 'true' }}
         run: node repo/notifier/check-posts.mjs --config repo/notifier/config.json --state state/state.json

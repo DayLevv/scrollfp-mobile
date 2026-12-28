@@ -181,6 +181,7 @@ function buildHelpText() {
     "<code>/mode filter</code> — hanya tag/idol",
     "<code>/unpublic on|off</code> — tampil/sembunyikan unpublik",
     "<code>/check</code> — paksa cek website sekarang",
+    "<code>/digest [24|168]</code> — kirim rekap top post",
     "<code>/archive status</code> — cek progres arsip Old Media",
     "<code>/archive both 2 5</code> — tarik arsip halaman 2–5",
     "<code>/status</code> — cek status site",
@@ -471,6 +472,17 @@ export default {
       reply = r.ok
         ? "🔄 Mengecek <code>idolfap.com</code> &amp; <code>idolfake.org</code>... Hasilnya (ada / tidak ada post baru) akan masuk ±30–60 detik."
         : `⚠️ Gagal memicu workflow (HTTP ${r.status || "?"}). Pastikan izin <code>GH_TOKEN</code> sudah mencakup <b>Actions: Read and write</b>.`;
+    } else if (cmd === "digest") {
+      const rawHours = parseInt(arg || "24", 10);
+      const hours = Number.isFinite(rawHours) ? Math.max(1, Math.min(336, rawHours)) : 24;
+      const r = await dispatchWorkflow(env, {
+        send_digest: "true",
+        digest_hours: String(hours),
+        report_chat_id: String(replyChatId),
+      });
+      reply = r.ok
+        ? `📊 Menyiapkan digest <b>${hours} jam</b> terakhir...`
+        : `⚠️ Gagal memicu digest (HTTP ${r.status || "?"}).`;
     } else if (cmd === "archive") {
       const parts = arg.split(/\s+/).filter(Boolean);
       const sub = (parts[0] || "status").toLowerCase();
@@ -553,12 +565,38 @@ export default {
     return new Response("ok", { status: 200 });
   },
 
-  // Cloudflare Cron Trigger: fires ON TIME (no GitHub cron delay/skip).
-  async scheduled(_event, env, ctx) {
-    ctx.waitUntil(
-      dispatchWorkflow(env).then((r) => {
-        if (!r.ok) console.error("scheduled dispatch failed:", r.status, r.error);
-      }),
-    );
+  // Cloudflare Cron Trigger: fires ON TIME (no GitHub cron delay/skip), plus heartbeat & optional daily digest.
+  async scheduled(event, env, ctx) {
+    const task = async () => {
+      const r = await dispatchWorkflow(env);
+      if (!r.ok) console.error("scheduled dispatch failed:", r.status, r.error);
+
+      // Optional daily digest via env DIGEST_HOUR_UTC (e.g. "14" for 21:00 WIB)
+      if (env.DIGEST_HOUR_UTC !== undefined && String(env.DIGEST_HOUR_UTC).trim() !== "") {
+        const targetHour = parseInt(String(env.DIGEST_HOUR_UTC).trim(), 10);
+        const now = new Date(event?.scheduledTime || Date.now());
+        if (Number.isFinite(targetHour) && now.getUTCHours() === targetHour && now.getUTCMinutes() < 5) {
+          await dispatchWorkflow(env, { send_digest: "true", digest_hours: "24" });
+        }
+      }
+
+      // Heartbeat alert if notifier state hasn't updated for > 45 minutes
+      const alertToken = cleanToken(env.TG_ALERT_BOT_TOKEN);
+      const alertChatId = String(env.TG_ALERT_CHAT_ID || "").trim();
+      if (alertToken && alertChatId) {
+        const state = await loadNotifierState(env);
+        const lastRunMs = state?.lastRunAt ? Date.parse(state.lastRunAt) : 0;
+        if (lastRunMs > 0 && Date.now() - lastRunMs > 45 * 60 * 1000) {
+          const minsAgo = Math.round((Date.now() - lastRunMs) / 60000);
+          await tgCall(alertToken, "sendMessage", {
+            chat_id: alertChatId,
+            text: `💓 <b>Heartbeat Alert — Scroll Fap Radar</b>\nState terakhir diperbarui <b>${minsAgo} menit lalu</b> (<code>${escapeHtml(formatWibTime(new Date(lastRunMs)))}</code>).\nCek GitHub Actions atau izin <code>GH_TOKEN</code>.`,
+            parse_mode: "HTML",
+            disable_web_page_preview: true,
+          });
+        }
+      }
+    };
+    ctx.waitUntil(task());
   },
 };

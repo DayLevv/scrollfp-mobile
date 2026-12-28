@@ -38,6 +38,8 @@ function parseArgs(argv) {
     sendLatest: process.env.SEND_LATEST === "true",
     syncHomepage: process.env.SYNC_HOMEPAGE === "true",
     testAlert: process.env.TEST_ALERT === "true",
+    sendDigest: process.env.SEND_DIGEST === "true",
+    digestHours: Math.max(1, Math.min(336, parseInt(process.env.DIGEST_HOURS || "24", 10) || 24)),
     reportChatId: String(process.env.REPORT_CHAT_ID || "").trim().replace(/\s+/g, ""),
     refreshPost: String(process.env.REFRESH_POST || "").trim(),
     fixtures: {},
@@ -51,6 +53,8 @@ function parseArgs(argv) {
     else if (a === "--send-latest") args.sendLatest = true;
     else if (a === "--sync-homepage") args.syncHomepage = true;
     else if (a === "--test-alert") args.testAlert = true;
+    else if (a === "--digest") args.sendDigest = true;
+    else if (a === "--digest-hours" && argv[i + 1]) args.digestHours = Math.max(1, Math.min(336, parseInt(argv[++i], 10) || 24));
     else if (a === "--report-chat-id" && argv[i + 1]) args.reportChatId = argv[++i];
     else if (a === "--refresh-post" && argv[i + 1]) args.refreshPost = argv[++i];
     else if (a === "--fixture" && argv[i + 1]) {
@@ -1770,6 +1774,23 @@ async function run() {
     throw new Error("TG_RADAR_BOT_TOKEN/TG_RADAR_CHAT_ID (atau fallback TG_BOT_TOKEN/TG_CHAT_ID) wajib diset.");
   }
 
+  if (args.sendDigest) {
+    const digestText = buildDigestMessage(args.digestHours);
+    if (canSendTg && radarBot) {
+      const targetChat = args.reportChatId || radarBot.chatId;
+      await tgCall(radarBot.baseApi, "sendMessage", {
+        chat_id: targetChat,
+        text: digestText,
+        parse_mode: "HTML",
+        disable_web_page_preview: true,
+      });
+      console.log(`[digest] terkirim (${args.digestHours}h) ke ${targetChat}`);
+    } else {
+      console.log(`[dry-run digest]\n${digestText}`);
+    }
+    return;
+  }
+
   const baseStatuses = Array.isArray(config.statuses) && config.statuses.length > 0
     ? config.statuses
     : ["public", "locked", "unpublic"];
@@ -1788,8 +1809,84 @@ async function run() {
   const listingStatsByKey = new Map();
   if (!Array.isArray(state.pendingStatsUpdates)) state.pendingStatsUpdates = [];
   if (!Array.isArray(state.trackedLocked)) state.trackedLocked = [];
+  if (!Array.isArray(state.digestQueue)) state.digestQueue = [];
   if (!state.sentIdsByChat || typeof state.sentIdsByChat !== "object") state.sentIdsByChat = {};
   const MAX_SENT_PER_CHAT = 600;
+  const MAX_DIGEST_ITEMS = 250;
+  const DIGEST_MAX_AGE_MS = 8 * 24 * 3600 * 1000;
+  const recordDigestItem = (post, matchedTags = []) => {
+    const nowMs = Date.now();
+    state.digestQueue = state.digestQueue.filter((x) => nowMs - Number(x.sentAt || 0) <= DIGEST_MAX_AGE_MS);
+    const key = `${String(post.host || "").toLowerCase()}:${post.id}`;
+    const existing = state.digestQueue.find((x) => `${x.host}:${x.id}` === key);
+    if (existing) {
+      if (post.rating) existing.rating = post.rating;
+      if (post.likes) existing.likes = post.likes;
+      existing.status = post.status || existing.status;
+      return;
+    }
+    state.digestQueue.unshift({
+      host: String(post.host || "").toLowerCase(),
+      id: post.id,
+      title: String(post.title || post.id).slice(0, 100),
+      status: post.status || "public",
+      rating: post.rating || "",
+      likes: post.likes || "",
+      detail_url: post.detail_url || "",
+      fav: Array.isArray(matchedTags) && matchedTags.length > 0,
+      sentAt: nowMs,
+    });
+    if (state.digestQueue.length > MAX_DIGEST_ITEMS) state.digestQueue.length = MAX_DIGEST_ITEMS;
+  };
+  const parseNumericScore = (v) => {
+    const m = String(v || "").replace(/,/g, "").match(/-?\d+(?:\.\d+)?/);
+    return m ? Number(m[0]) : -Infinity;
+  };
+  const buildDigestMessage = (hours = 24) => {
+    const cutoff = Date.now() - hours * 3600 * 1000;
+    const items = (state.digestQueue || []).filter((x) => Number(x.sentAt || 0) >= cutoff);
+    const label = hours >= 168 ? `${Math.round(hours / 24)} Hari` : `${hours} Jam`;
+    if (items.length === 0) {
+      return `📊 <b>Digest ${label} Terakhir</b>\n<i>Tidak ada postingan baru tercatat dalam periode ini.</i>\n\n<i>🕒 ${escapeHtml(formatWibTime(new Date()))}</i>`;
+    }
+    const byHost = {};
+    const byStatus = { public: 0, locked: 0, unpublic: 0 };
+    let favCount = 0;
+    for (const it of items) {
+      byHost[it.host] = (byHost[it.host] || 0) + 1;
+      byStatus[it.status] = (byStatus[it.status] || 0) + 1;
+      if (it.fav) favCount++;
+    }
+    const hostSummary = Object.entries(byHost)
+      .map(([h, c]) => `<code>${escapeHtml(h)}</code>: <b>${c}</b>`)
+      .join(" · ");
+    const topItems = [...items]
+      .sort((a, b) => {
+        const ra = parseNumericScore(a.rating);
+        const rb = parseNumericScore(b.rating);
+        if (rb !== ra) return rb - ra;
+        return parseNumericScore(b.likes) - parseNumericScore(a.likes);
+      })
+      .slice(0, 5);
+    const topLines = topItems.map((it, idx) => {
+      const stats = [it.rating ? `⭐${escapeHtml(it.rating)}` : "", it.likes ? `♥${escapeHtml(it.likes)}` : ""]
+        .filter(Boolean)
+        .join(" ");
+      const titleText = escapeHtml(it.title || it.id);
+      const linked = it.detail_url ? `<a href="${escapeHtml(it.detail_url)}">${titleText}</a>` : titleText;
+      return `${idx + 1}. ${it.fav ? "💖 " : ""}${linked}${stats ? ` (${stats})` : ""}`;
+    });
+    return [
+      `📊 <b>Digest ${label} Terakhir — ${items.length} Post</b>`,
+      hostSummary,
+      `🔓 ${byStatus.public || 0}  ·  🔒 ${byStatus.locked || 0}  ·  👁‍🗨 ${byStatus.unpublic || 0}  ·  💖 ${favCount}`,
+      "",
+      "<b>🏆 Top Rating / Likes</b>",
+      ...topLines,
+      "",
+      `<i>🕒 ${escapeHtml(formatWibTime(new Date()))}</i>`,
+    ].join("\n");
+  };
   const MAX_TRACKED_LOCKED = 60;
   const LOCK_RECHECK_INTERVAL_MS = 30 * 60 * 1000;
   const LOCK_EXPIRE_MS = 14 * 24 * 3600 * 1000;
@@ -2060,6 +2157,7 @@ async function run() {
             }
           }
           trackLockedPost(post);
+          recordDigestItem(post, matchedTags);
           if (sentTargets.length > 0 && post.detail_url) {
             state.pendingStatsUpdates.push({
               host,

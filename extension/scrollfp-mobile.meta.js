@@ -13,4 +13,5 @@
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
 // @connect      api.telegram.org
+// @connect      *.workers.dev
 // ==/UserScript==
