@@ -717,7 +717,7 @@ export default {
             const botUsername = String(env.TG_RADAR_BOT_USERNAME || "ScrollFapRadarBot").replace(/^@/, "");
             await tgCall(token, "answerCallbackQuery", {
               callback_query_id: cqId,
-              url: `https://t.me/${botUsername}`,
+              url: `https://t.me/${botUsername}?start=wp`,
             });
           } else {
             await answer("Mulai DM @ScrollFapRadarBot dulu lalu coba lagi.", true);
@@ -1005,6 +1005,9 @@ export default {
             ? `🔄 Refresh statistik <code>${escapeHtml(host)} #${escapeHtml(postId)}</code> dipicu (~30–60 dtk).`
             : `⚠️ Gagal memicu refresh (HTTP ${r.status || "?"}).`;
         }
+      } else if (arg === "wp") {
+        // Silent landing when redirected from ⭐ Watch button (picker message is already sent).
+        reply = "";
       } else {
         reply = buildHelpText();
       }
