@@ -637,10 +637,13 @@ export default {
         const mapEvent = (ev) => (ev === "schedule" ? "cron" : ev === "workflow_dispatch" ? "manual" : String(ev || ""));
         const pendingCount = runs.filter((r) => ["pending", "queued", "waiting"].includes(r.status)).length;
         const cancelledCount = runs.filter((r) => r.conclusion === "cancelled").length;
-        const runningArch = runs.find((r) => r.status === "in_progress" && /backfill/i.test(r.name || ""));
+        const runningArch = runs.find((r) => r.status === "in_progress" && /backfill archive/i.test(r.name || ""));
+        const runningEdit = runs.find((r) => r.status === "in_progress" && /backfill edit/i.test(r.name || ""));
         const lines = ["<b>⚙️ Antrean &amp; Status Job Terbaru</b>", ""];
         if (runningArch) {
           lines.push("<blockquote>⚠️ <b>Arsip Old Media</b> sedang berjalan — job Radar ikut antre (1 grup antrean agar <code>state.json</code> tidak bentrok).</blockquote>", "");
+        } else if (runningEdit) {
+          lines.push("<blockquote>🔵 <b>Backfill Edit</b> sedang memperbarui pesan lama di IF/FK/SR. Job <b>Radar</b> tetap jalan normal secara terpisah.</blockquote>", "");
         } else if (pendingCount > 0 && cancelledCount >= 2) {
           lines.push("<blockquote>💡 Banyak run 🟠 <b>Dibatalkan</b> karena job sebelumnya masih berjalan (GitHub hanya simpan 1 job antre per grup).</blockquote>", "");
         }
@@ -750,7 +753,7 @@ export default {
   async scheduled(event, env, ctx) {
     const task = async () => {
       const recentRuns = await loadRecentRuns(env);
-      const archRunning = recentRuns.some((run) => run.status === "in_progress" && /backfill/i.test(run.name || ""));
+      const archRunning = recentRuns.some((run) => run.status === "in_progress" && /backfill archive/i.test(run.name || ""));
       if (archRunning) {
         console.log("scheduled dispatch skipped: backfill workflow currently in_progress");
       } else {
