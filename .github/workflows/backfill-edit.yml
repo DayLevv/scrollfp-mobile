@@ -13,6 +13,17 @@ on:
         required: false
         type: boolean
         default: false
+      channel_filter:
+        description: "Pilih channel: all, old_media, if, fk, sr"
+        required: false
+        type: choice
+        default: all
+        options:
+          - all
+          - old_media
+          - if
+          - fk
+          - sr
 
 permissions:
   contents: read
@@ -20,7 +31,7 @@ permissions:
 jobs:
   edit:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - name: Checkout main
         uses: actions/checkout@v4
@@ -44,6 +55,7 @@ jobs:
           RADAR_PREFS: ${{ vars.RADAR_PREFS }}
           FETCH_STATS: ${{ github.event.inputs.fetch_stats || 'true' }}
           REPLACE_GIFS: ${{ github.event.inputs.replace_gifs || 'false' }}
+          CHANNEL_FILTER: ${{ github.event.inputs.channel_filter || 'all' }}
         run: |
           ARGS="--export notifier/backfill-all.json"
           if [ "$FETCH_STATS" = "true" ]; then
@@ -51,5 +63,8 @@ jobs:
           fi
           if [ "$REPLACE_GIFS" = "true" ]; then
             ARGS="$ARGS --replace-gifs"
+          fi
+          if [ -n "$CHANNEL_FILTER" ] && [ "$CHANNEL_FILTER" != "all" ]; then
+            ARGS="$ARGS --channel $CHANNEL_FILTER"
           fi
           node notifier/backfill-edit.mjs $ARGS

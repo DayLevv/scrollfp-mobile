@@ -42,6 +42,7 @@ function parseArgs(argv) {
     limit: 0,
     delayMs: 1100,
     onlyOld: false,
+    channel: "all",
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -51,6 +52,7 @@ function parseArgs(argv) {
     else if (a === "--fetch-stats") args.fetchStats = true;
     else if (a === "--replace-gifs") args.replaceGifs = true;
     else if (a === "--only-old") args.onlyOld = true;
+    else if (a === "--channel" && argv[i + 1]) args.channel = String(argv[++i]).trim().toLowerCase();
     else if (a === "--limit" && argv[i + 1]) args.limit = Number(argv[++i]) || 0;
     else if (a === "--delay-ms" && argv[i + 1]) args.delayMs = Math.max(300, Number(argv[++i]) || 1100);
   }
@@ -440,6 +442,19 @@ async function run() {
       ? raw.items.map((it) => ({ ...it, sentDate: it.sentDate ? new Date(it.sentDate) : new Date() }))
       : (Array.isArray(raw.messages) ? raw.messages : []).map(parseExportedMessage).filter(Boolean);
     channels = [{ name: raw.name || exportChatId, chatId: args.chatId || exportChatId, items }];
+  }
+
+  if (args.channel && args.channel !== "all") {
+    const matchMap = {
+      old_media: /old media/i,
+      old: /old media/i,
+      if: /idolfap/i,
+      fk: /idolfake/i,
+      sr: /radar/i,
+    };
+    const rx = matchMap[args.channel] || new RegExp(args.channel.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+    channels = channels.filter((c) => rx.test(String(c.name || "")));
+    console.log(`[filter] channel="${args.channel}" -> ${channels.map((c) => `${c.name} (${c.items.length})`).join(", ") || "tidak ada"}`);
   }
 
   // Shared caches across IF / FK / SR so each unique post is fetched & muxed ONLY ONCE!
