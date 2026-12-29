@@ -602,7 +602,12 @@ async function run() {
           fd.append("media", JSON.stringify(mediaObj));
           if (replyMarkup) fd.append("reply_markup", JSON.stringify(replyMarkup));
           fd.append("video", new Blob([mv.buf], { type: "video/mp4" }), `${post.id}.mp4`);
-          const rep = await tgSendForm(baseApi, "editMessageMedia", fd);
+          let rep;
+          try {
+            rep = await tgSendForm(baseApi, "editMessageMedia", fd);
+          } catch (err) {
+            rep = { ok: false, status: 0, data: { description: err?.message || String(err) } };
+          }
           if (rep.ok) {
             totalReplaced++;
             console.log(`[gif->video] ${ch.name} #${item.messageId} -> ${key}`);
@@ -613,22 +618,27 @@ async function run() {
         }
       }
 
-      const res = item.hasMedia
-        ? await tgCall(baseApi, "editMessageCaption", {
-            chat_id: ch.chatId,
-            message_id: item.messageId,
-            caption: newText,
-            parse_mode: "HTML",
-            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-          })
-        : await tgCall(baseApi, "editMessageText", {
-            chat_id: ch.chatId,
-            message_id: item.messageId,
-            text: newText,
-            parse_mode: "HTML",
-            disable_web_page_preview: false,
-            ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
-          });
+      let res;
+      try {
+        res = item.hasMedia
+          ? await tgCall(baseApi, "editMessageCaption", {
+              chat_id: ch.chatId,
+              message_id: item.messageId,
+              caption: newText,
+              parse_mode: "HTML",
+              ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+            })
+          : await tgCall(baseApi, "editMessageText", {
+              chat_id: ch.chatId,
+              message_id: item.messageId,
+              text: newText,
+              parse_mode: "HTML",
+              disable_web_page_preview: false,
+              ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+            });
+      } catch (err) {
+        res = { ok: false, status: 0, data: { description: err?.message || String(err) } };
+      }
 
       if (res.ok) {
         totalEdited++;
