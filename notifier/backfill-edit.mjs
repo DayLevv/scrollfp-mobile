@@ -387,14 +387,30 @@ async function run() {
   }
   const baseApi = token ? `https://api.telegram.org/bot${token}` : "";
 
-  // Resolve active watchlist from RADAR_PREFS env (if set) so pre-/watch posts also get FAVORIT banner
+  // Resolve active watchlist from RADAR_PREFS env (including grouped schema & · aliases)
   let envWatchlist = [];
   if (process.env.RADAR_PREFS) {
     try {
       const parsed = JSON.parse(process.env.RADAR_PREFS);
-      if (Array.isArray(parsed?.watchlist)) {
-        envWatchlist = parsed.watchlist.map((s) => String(s || "").trim().toLowerCase()).filter(Boolean);
+      const wlSet = new Set();
+      const addTerm = (raw) => {
+        const s = String(raw || "").trim().toLowerCase();
+        if (!s) return;
+        if (s.includes("·")) {
+          for (const part of s.split("·")) {
+            const p = part.trim();
+            if (p.length >= 2) wlSet.add(p);
+          }
+        } else if (s.length >= 2) {
+          wlSet.add(s);
+        }
+      };
+      for (const key of ["watchlist", "watchGroups", "watchMembers", "watchCreators"]) {
+        if (Array.isArray(parsed?.[key])) {
+          for (const entry of parsed[key]) addTerm(entry);
+        }
       }
+      envWatchlist = [...wlSet];
     } catch {
       // ignore invalid RADAR_PREFS
     }
@@ -489,10 +505,10 @@ async function run() {
         }
       }
 
-      const mergedMatched = [...new Set([
-        ...(Array.isArray(item.matchedTags) ? item.matchedTags.map((t) => String(t || "").trim().toLowerCase()).filter(Boolean) : []),
-        ...matchWatchlist(post, envWatchlist),
-      ])];
+      // Recompute FAVORIT matches strictly using word-boundary matchWatchlist so false positives (e.g. "momo" in "MOMOLAND") are removed.
+      const mergedMatched = envWatchlist.length > 0
+        ? matchWatchlist(post, envWatchlist)
+        : matchWatchlist(post, Array.isArray(item.matchedTags) ? item.matchedTags : []);
 
       const hasButton = /^https?:\/\//i.test(post.detail_url || "");
       const isOldAlbum = item.hasMedia && Number(post.media_count || 1) >= 2 && !item.isAnimation;

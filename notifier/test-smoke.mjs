@@ -12,6 +12,7 @@ import {
   buildPostMessage,
   buildPostReplyMarkup,
   extractPublishedAtFromHtml,
+  matchWatchlist,
   pickActorTermsForWatch,
 } from "./check-posts.mjs";
 
@@ -74,4 +75,17 @@ assert.ok(workerSrc.includes("setTimeout(resolve, 10000)"), "worker should auto-
 assert.ok(workerSrc.includes("deleteCopiedMediaRange"), "worker should auto-delete copied DM media");
 assert.ok(workerSrc.includes("export default"), "worker should export default object");
 
-console.log("[smoke-test] ALL CHECKS PASSED (5/5)");
+// 6. Word-boundary watchlist matching prevents false positives (e.g. "momo" must NOT match "MOMOLAND")
+const nancyPost = {
+  title: "Nancy - nude",
+  tags: [{ label: "nancx", isAuthor: true }, { label: "MOMOLAND" }, { label: "Nancy" }, { label: "nude" }],
+};
+assert.deepEqual(matchWatchlist(nancyPost, ["momo", "liz"]), [], "momo/liz must not substring-match MOMOLAND");
+
+const momoPost = {
+  title: "Momo - dance",
+  tags: [{ label: "TWICE" }, { label: "Momo" }, { label: "Hirai Momo" }],
+};
+assert.deepEqual(matchWatchlist(momoPost, ["momo"]), ["momo"], "momo must match exact Momo token");
+
+console.log("[smoke-test] ALL CHECKS PASSED (6/6)");

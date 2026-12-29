@@ -1022,20 +1022,31 @@ export function enrichPostFromDetail(post, detailHtml, detailUrl, httpStatus = 2
   return updated;
 }
 
+function escapeRegex(str) {
+  return String(str || "").replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 export function matchWatchlist(post, watchlist) {
   const terms = (Array.isArray(watchlist) ? watchlist : [])
     .map((s) => String(s || "").trim().toLowerCase())
     .filter(Boolean);
   if (terms.length === 0) return [];
 
-  const haystack = [
-    post.title || "",
-    ...(Array.isArray(post.tags) ? post.tags.map((t) => (typeof t === "string" ? t : t?.label || "")) : []),
+  const fields = [
+    String(post?.title || ""),
+    ...(Array.isArray(post?.tags) ? post.tags.map((t) => (typeof t === "string" ? t : t?.label || "")) : []),
   ]
-    .join(" \n ")
-    .toLowerCase();
+    .map((s) => String(s || "").toLowerCase())
+    .filter(Boolean);
 
-  return terms.filter((term) => haystack.includes(term));
+  return terms.filter((term) => {
+    const hasLatinOrDigit = /[a-z0-9]/.test(term);
+    if (!hasLatinOrDigit) {
+      return fields.some((f) => f.includes(term));
+    }
+    const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(term)}(?:$|[^a-z0-9])`, "i");
+    return fields.some((f) => re.test(f));
+  });
 }
 
 export function shouldNotifyPost(post, prefs) {
