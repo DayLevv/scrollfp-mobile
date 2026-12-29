@@ -17,10 +17,12 @@ import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
   buildPostMessage,
+  buildPostReplyMarkup,
   enrichPostFromDetail,
   matchWatchlist,
   parseListingHtml,
   recordChannelStat,
+  sendAlbumActionBar,
   shouldNotifyPost,
 } from "./check-posts.mjs";
 
@@ -267,9 +269,7 @@ async function fetchArchiveListing(host, page, cookie) {
 
 async function sendArchivePost(baseApi, chatId, post, matchedTags, cookie) {
   const hasButton = /^https?:\/\//i.test(post.detail_url || "");
-  const replyMarkup = hasButton
-    ? { inline_keyboard: [[{ text: "↗️ Buka Postingan", url: post.detail_url }]] }
-    : undefined;
+  const replyMarkup = buildPostReplyMarkup(post, { includeActions: true });
   const referer = post.detail_url || `https://${post.host}/`;
   const videoUrl = String(post.video_url || "").trim();
   const nonHlsVideos = (
@@ -290,6 +290,7 @@ async function sendArchivePost(baseApi, chatId, post, matchedTags, cookie) {
   if (combinedEntries.length >= 2 && (nonHlsVideos.length >= 2 || (nonHlsVideos.length >= 1 && imageUrls.length >= 1))) {
     const albumCaption = buildCaptionSafe(post, matchedTags, { includeLink: true, extraNote });
     let sentTotal = 0;
+    let firstMsgId = 0;
     for (let i = 0; i < combinedEntries.length; i += 10) {
       const chunk = combinedEntries.slice(i, i + 10);
       const fd = new FormData();
@@ -327,12 +328,16 @@ async function sendArchivePost(baseApi, chatId, post, matchedTags, cookie) {
         fd.append("media", JSON.stringify(mediaItems));
         const upGroup = await tgSendForm(baseApi, "sendMediaGroup", fd);
         if (upGroup.ok) {
+          if (!firstMsgId) firstMsgId = Number(upGroup.result?.[0]?.message_id || 0);
           sentTotal += mediaItems.length;
           if (i + 10 < combinedEntries.length) await sleep(1200);
         }
       }
     }
-    if (sentTotal > 0) return { ok: true, mode: `mixed_album:${sentTotal}` };
+    if (sentTotal > 0) {
+      await sendAlbumActionBar(baseApi, chatId, post, firstMsgId, sentTotal, "Album Media");
+      return { ok: true, mode: `mixed_album:${sentTotal}` };
+    }
   }
 
   // 1. Video (download + ffmpeg silent AAC mux to prevent GIF conversion)
@@ -377,6 +382,7 @@ async function sendArchivePost(baseApi, chatId, post, matchedTags, cookie) {
   if (imageUrls.length >= 2) {
     const albumCaption = buildCaptionSafe(post, matchedTags, { includeLink: true, extraNote });
     let sentTotal = 0;
+    let firstMsgId = 0;
     for (let i = 0; i < imageUrls.length; i += 10) {
       const chunk = imageUrls.slice(i, i + 10);
       if (chunk.length >= 2) {
@@ -387,6 +393,7 @@ async function sendArchivePost(baseApi, chatId, post, matchedTags, cookie) {
         }));
         const directGroup = await tgCall(baseApi, "sendMediaGroup", { chat_id: chatId, media: mediaItems });
         if (directGroup.ok) {
+          if (!firstMsgId) firstMsgId = Number(directGroup.result?.[0]?.message_id || 0);
           sentTotal += chunk.length;
           if (i + 10 < imageUrls.length) await sleep(1200);
           continue;
@@ -411,13 +418,17 @@ async function sendArchivePost(baseApi, chatId, post, matchedTags, cookie) {
           fd.append("media", JSON.stringify(attachItems));
           const upGroup = await tgSendForm(baseApi, "sendMediaGroup", fd);
           if (upGroup.ok) {
+            if (!firstMsgId) firstMsgId = Number(upGroup.result?.[0]?.message_id || 0);
             sentTotal += attachItems.length;
             if (i + 10 < imageUrls.length) await sleep(1200);
           }
         }
       }
     }
-    if (sentTotal > 0) return { ok: true, mode: `album:${sentTotal}` };
+    if (sentTotal > 0) {
+      await sendAlbumActionBar(baseApi, chatId, post, firstMsgId, sentTotal, "Galeri Foto");
+      return { ok: true, mode: `album:${sentTotal}` };
+    }
   }
 
   // 3. Single photo / thumbnail fallback
