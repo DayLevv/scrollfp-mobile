@@ -2203,6 +2203,15 @@ async function run() {
     const arr = state.sentIdsByChat[String(chatId)];
     return Array.isArray(arr) && arr.includes(`${host}:${postId}`);
   };
+  const resolveChannelStatKey = (tgt, host) => {
+    if (!tgt) return "";
+    if (favoritChatId && tgt.chatId === favoritChatId) return "fav";
+    if (radarBot && tgt.chatId === radarBot.chatId) return "sr";
+    const h = String(host || "").toLowerCase();
+    if (h.includes("idolfap")) return "if";
+    if (h.includes("idolfake")) return "fk";
+    return "";
+  };
   const markSentToChat = (chatId, host, postId) => {
     const k = String(chatId);
     const val = `${host}:${postId}`;
@@ -2378,6 +2387,7 @@ async function run() {
           for (const tgt of siteTargets) {
             await sendPostNotification(tgt.baseApi, tgt.chatId, sample, matchedTags, cookie, postCache);
             markSentToChat(tgt.chatId, host, sample.id);
+            recordChannelStat(state, resolveChannelStatKey(tgt, host));
           }
           console.log(`[test-sent] ${host}: #${sample.id} (${siteTargets.length} channel)`);
         } else {
@@ -2452,6 +2462,7 @@ async function run() {
             const res = await sendPostNotification(tgt.baseApi, tgt.chatId, post, matchedTags, cookie, postCache);
             lastMode = res.mode;
             markSentToChat(tgt.chatId, host, post.id);
+            recordChannelStat(state, resolveChannelStatKey(tgt, host));
             if (res.messageId) {
               sentTargets.push({
                 chatId: tgt.chatId,
@@ -2604,6 +2615,7 @@ async function run() {
           if (ti > 0) await sleep(600);
           const tgt = unlockTargets[ti];
           await sendPostNotification(tgt.baseApi, tgt.chatId, enriched, matchedTags, cookie, postCache);
+          recordChannelStat(state, resolveChannelStatKey(tgt, item.host));
         }
         console.log(`[unlocked] ${item.host} #${item.id} (${unlockTargets.length} channel)`);
       } catch (err) {
@@ -2761,7 +2773,40 @@ async function run() {
   }
 }
 
-export { buildTelegramApi, checkBotTokenHealth, humanizeTgError, sendAlert };
+const CHANNEL_STATS_MAX_AGE_MS = 30 * 24 * 3600 * 1000;
+const CHANNEL_STATS_MAX_EVENTS = 15000;
+const CHANNEL_STAT_KEYS = ["sr", "if", "fk", "fav", "oldMedia"];
+
+function recordChannelStat(state, channelKey, nowMs = Date.now()) {
+  if (!state || typeof state !== "object") return;
+  if (!CHANNEL_STAT_KEYS.includes(channelKey)) return;
+  if (!state.channelStats || typeof state.channelStats !== "object") {
+    state.channelStats = {
+      startedAt: new Date(nowMs).toISOString(),
+      totals: { sr: 0, if: 0, fk: 0, fav: 0, oldMedia: 0 },
+      events: [],
+    };
+  }
+  const cs = state.channelStats;
+  if (!cs.totals || typeof cs.totals !== "object") {
+    cs.totals = { sr: 0, if: 0, fk: 0, fav: 0, oldMedia: 0 };
+  }
+  if (!Array.isArray(cs.events)) cs.events = [];
+  if (!cs.startedAt) cs.startedAt = new Date(nowMs).toISOString();
+
+  cs.totals[channelKey] = Number(cs.totals[channelKey] || 0) + 1;
+  cs.events.push({ t: nowMs, c: channelKey });
+
+  const cutoff = nowMs - CHANNEL_STATS_MAX_AGE_MS;
+  if (cs.events.length > CHANNEL_STATS_MAX_EVENTS || (cs.events[0] && Number(cs.events[0].t || 0) < cutoff)) {
+    cs.events = cs.events.filter((e) => Number(e?.t || 0) >= cutoff);
+    if (cs.events.length > CHANNEL_STATS_MAX_EVENTS) {
+      cs.events = cs.events.slice(-CHANNEL_STATS_MAX_EVENTS);
+    }
+  }
+}
+
+export { buildTelegramApi, checkBotTokenHealth, humanizeTgError, recordChannelStat, sendAlert };
 
 const isMain =
   Boolean(process.argv[1]) &&

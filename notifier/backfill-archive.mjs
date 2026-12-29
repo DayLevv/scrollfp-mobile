@@ -20,6 +20,7 @@ import {
   enrichPostFromDetail,
   matchWatchlist,
   parseListingHtml,
+  recordChannelStat,
   shouldNotifyPost,
 } from "./check-posts.mjs";
 
@@ -601,6 +602,7 @@ async function run() {
         sentSet.add(idKey);
         sentList.unshift(idKey);
         if (sentList.length > 2500) sentList.length = 2500;
+        recordChannelStat(state, "oldMedia");
         console.log(`[sent:${r.mode}] ${host} #${post.id} [${post.status}] ${post.title}`);
         const pct = 20 + Math.round((totalSent / Math.max(1, args.maxPosts)) * 75);
         await updateArchiveProgress(pct, `<i>Terkirim <b>${totalSent}/${args.maxPosts}</b> · dilewati <b>${totalSkipped}</b> · situs: <code>${escapeHtml(host)}</code></i>`);

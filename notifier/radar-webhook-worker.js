@@ -488,21 +488,81 @@ function buildHelpText() {
     "<code>/archive status</code> — cek progres arsip Old Media",
     "<code>/archive both 2 5</code> — tarik arsip (live bar)",
     "<code>/jobs</code> — lihat antrean GitHub Actions",
+    "<code>/stats [jam]</code> — jumlah post per channel (default 24j)",
     "<code>/status</code> — cek status site",
     "",
     "<i>⚡ Mode instan aktif (webhook).</i>",
   ].join("\n");
 }
 
+function computeChannelStats(state, hours = 24, nowMs = Date.now()) {
+  const cs = state?.channelStats && typeof state.channelStats === "object" ? state.channelStats : {};
+  const rawTotals = cs.totals && typeof cs.totals === "object" ? cs.totals : {};
+  const totals = {
+    sr: Number(rawTotals.sr || 0),
+    if: Number(rawTotals.if || 0),
+    fk: Number(rawTotals.fk || 0),
+    fav: Number(rawTotals.fav || 0),
+    oldMedia: Number(rawTotals.oldMedia || 0),
+  };
+  const windowMs = hours * 3600 * 1000;
+  const cutoff = nowMs - windowMs;
+  const recent = { sr: 0, if: 0, fk: 0, fav: 0, oldMedia: 0 };
+  const events = Array.isArray(cs.events) ? cs.events : [];
+  for (const e of events) {
+    const t = Number(e?.t || 0);
+    const c = String(e?.c || "");
+    if (t >= cutoff && t <= nowMs && Object.prototype.hasOwnProperty.call(recent, c)) {
+      recent[c] += 1;
+    }
+  }
+  return { startedAt: cs.startedAt || "", totals, recent, cutoff };
+}
+
+function buildStatsText(state, hours = 24, now = new Date()) {
+  const nowMs = now.getTime();
+  const h = Math.max(1, Math.min(720, Math.round(Number(hours) || 24)));
+  const { startedAt, totals, recent, cutoff } = computeChannelStats(state, h, nowMs);
+  const label = h === 24 ? "24 jam terakhir" : `${h} jam terakhir`;
+  const fromWib = formatWibTime(new Date(cutoff));
+  const toWib = formatWibTime(now);
+  const lines = [
+    `<b>📊 Statistik Post per Channel</b>`,
+    `Rentang: <b>${label}</b>`,
+    `<code>${escapeHtml(fromWib)}</code> → <code>${escapeHtml(toWib)}</code>`,
+    "",
+    `<b>Utama (${label} / Total)</b>`,
+    `• SR (Radar): <b>${recent.sr}</b> / <code>${totals.sr}</code>`,
+    `• IF (Idolfap): <b>${recent.if}</b> / <code>${totals.if}</code>`,
+    `• FK (Idolfake): <b>${recent.fk}</b> / <code>${totals.fk}</code>`,
+    "",
+    `<b>Lainnya (${label} / Total)</b>`,
+    `• FAVORIT: <b>${recent.fav}</b> / <code>${totals.fav}</code>`,
+    `• Old Media: <b>${recent.oldMedia}</b> / <code>${totals.oldMedia}</code>`,
+  ];
+  if (startedAt) {
+    lines.push("", `<i>Mulai dicatat: ${escapeHtml(formatWibTime(new Date(startedAt)))}</i>`);
+  } else {
+    lines.push("", `<i>Belum ada post tercatat sejak tracking diaktifkan (baseline mulai dari 0).</i>`);
+  }
+  lines.push(`<i>Tips: pakai <code>/stats 6</code> atau <code>/stats 168</code> untuk rentang jam custom (maks 720).</i>`);
+  return lines.join("\n");
+}
+
 function buildStatusText(prefs, state) {
   const modeLabel = prefs.mode === "filter" ? "Filter Tag/Idol" : "Semua Postingan";
   const unpubLabel = prefs.hideUnpublic ? "Disembunyikan" : "Ditampilkan";
   const wl = prefs.watchlist || [];
+  const { totals, recent } = computeChannelStats(state, 24, Date.now());
   const lines = [
     "<b>📡 Status Scroll Fap Radar</b>",
     `Mode: <b>${modeLabel}</b> · Unpublik: <b>${unpubLabel}</b>`,
     `Watchlist (${wl.length}): ${wl.length ? escapeHtml(wl.join(", ")) : "<i>kosong</i>"}`,
     `Terakhir cek: <code>${state?.lastRunAt ? escapeHtml(formatWibTime(new Date(state.lastRunAt))) : "-"}</code>`,
+    "",
+    `<b>📊 Post (24j / Total)</b>`,
+    `SR: <b>${recent.sr}</b>/<code>${totals.sr}</code> · IF: <b>${recent.if}</b>/<code>${totals.if}</code> · FK: <b>${recent.fk}</b>/<code>${totals.fk}</code>`,
+    `FAV: <b>${recent.fav}</b>/<code>${totals.fav}</code> · Old: <b>${recent.oldMedia}</b>/<code>${totals.oldMedia}</code>`,
   ];
   if (state?.sites && typeof state.sites === "object") {
     lines.push("");
@@ -1239,6 +1299,11 @@ export default {
           reply = "";
         }
       }
+    } else if (cmd === "stats") {
+      const state = await loadNotifierState(env);
+      const rawHours = Number(String(arg || "").trim());
+      const hours = Number.isFinite(rawHours) && rawHours > 0 ? Math.min(720, Math.round(rawHours)) : 24;
+      reply = buildStatsText(state, hours, new Date());
     } else if (cmd === "status") {
       const [prefs, state] = await Promise.all([loadPrefs(env), loadNotifierState(env)]);
       reply = buildStatusText(prefs, state);

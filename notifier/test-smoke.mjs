@@ -14,6 +14,7 @@ import {
   extractPublishedAtFromHtml,
   matchWatchlist,
   pickActorTermsForWatch,
+  recordChannelStat,
 } from "./check-posts.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -88,4 +89,23 @@ const momoPost = {
 };
 assert.deepEqual(matchWatchlist(momoPost, ["momo"]), ["momo"], "momo must match exact Momo token");
 
-console.log("[smoke-test] ALL CHECKS PASSED (6/6)");
+// 7. Channel post stats tracking (totals + 30-day event pruning) + worker /stats command
+const statState = {};
+const baseMs = Date.parse("2026-12-29T08:00:00.000Z");
+recordChannelStat(statState, "sr", baseMs - 40 * 24 * 3600 * 1000); // should be pruned on next write
+recordChannelStat(statState, "sr", baseMs - 2 * 3600 * 1000);
+recordChannelStat(statState, "if", baseMs - 1 * 3600 * 1000);
+recordChannelStat(statState, "fk", baseMs);
+recordChannelStat(statState, "fav", baseMs);
+recordChannelStat(statState, "oldMedia", baseMs);
+assert.equal(statState.channelStats.totals.sr, 2, "sr total should keep all-time count even after event pruning");
+assert.equal(statState.channelStats.totals.if, 1);
+assert.equal(statState.channelStats.totals.fk, 1);
+assert.equal(statState.channelStats.totals.fav, 1);
+assert.equal(statState.channelStats.totals.oldMedia, 1);
+assert.equal(statState.channelStats.events.length, 5, "events older than 30 days should be pruned");
+assert.ok(workerSrc.includes('cmd === "stats"'), "worker should handle /stats command");
+assert.ok(workerSrc.includes("buildStatsText"), "worker should define buildStatsText");
+assert.ok(workerSrc.includes("computeChannelStats"), "worker should define computeChannelStats");
+
+console.log("[smoke-test] ALL CHECKS PASSED (7/7)");
